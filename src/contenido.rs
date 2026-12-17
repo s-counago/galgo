@@ -3,12 +3,18 @@
 //! Un contenido enorme se interpreta a trozos, desde varios hilos, antes de saber en qué estado empieza cada uno.
 //! Se supone que es el último conocido y se apunta qué se ha usado de él (`Estado::her`, `Resultado::deps`). Al coser
 //! se parchean los colores y los grosores; si falla algo que afecta a la geometría, el trozo se repite.
-use crate::documento::{error, Documento, Res};
+use crate::documento::{error, Documento, Error, Res};
 use crate::fuente::Fuente;
 use crate::objeto::{es_blanco, numero, Dic, Flujo, Obj};
-use crate::pintura::{a_rgb, decode, Guardadas, Imagen, Muestras, Pintura};
+use crate::pintura::{a_rgb, decode, Imagen, Muestras, Pintura};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
+
+mod costuras;
+mod enorme;
+mod formas;
+pub use formas::{invertir, Comun, Forma};
+use formas::Patron;
 
 /// Bytes legibles que tiene que haber detrás de un contenido; tienen que ser blancos.
 pub const MARGEN: usize = 32;
@@ -20,6 +26,8 @@ const MAX_GUIONES: f64 = 1e6;
 const PERIODO_MINIMO: f64 = 1.0 / 16.0;
 /// Cuerpo, en píxeles, por debajo del cual las letras se pintan como cajas con la misma tinta.
 const CUERPO_MINIMO: f64 = 1.0;
+/// Marca de los espacios de color `Pattern`.
+const PATRON: u8 = 128;
 
 pub type Matriz = [f64; 6];
 pub const IDENTIDAD: Matriz = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
@@ -62,12 +70,12 @@ struct Guion {
 /// Recorte acumulado. `caja` (x0, y0, x1, y1) está en píxeles enteros; los bordes que no son rectos van en `forma`.
 pub struct Recorte {
     pub caja: [i32; 4],
-    pub forma: Option<Forma>,
+    pub forma: Option<Contorno>,
     pub padre: Option<Arc<Recorte>>,
     /// Cobertura dentro de la caja, con la de los padres ya multiplicada. La calcula el primero que la necesita.
     pub mascara: OnceLock<Vec<f32>>,
 }
-pub struct Forma {
+pub struct Contorno {
     pub pts: Vec<[f32; 2]>,
     pub subs: Vec<u32>,
     pub par: bool,
@@ -85,7 +93,12 @@ pub struct Estado {
     trazo: [f32; 3],
     alfa_r: f32,
     alfa_t: f32,
-    /// Componentes del espacio de color.
+    mezcla: Modo,
+    mascara: Option<Arc<Mascara>>,
+    /// Si no es un color uniforme.
+    patron_r: Option<Arc<Patron>>,
+    patron_t: Option<Arc<Patron>>,
+    /// Componentes del espacio de color. Si es `Pattern`, `PATRON` más las del que lleva debajo.
     comp_r: u8,
     comp_t: u8,
     ancho: f64,
@@ -114,6 +127,10 @@ impl Estado {
             trazo: [0.0; 3],
             alfa_r: 1.0,
             alfa_t: 1.0,
+            mezcla: Modo::Normal,
+            mascara: None,
+            patron_r: None,
+            patron_t: None,
             comp_r: 1,
             comp_t: 1,
             ancho: 1.0,
@@ -160,10 +177,13 @@ impl Estado {
     }
     /// Si un trozo interpretado desde `self` vale también desde `real`, una vez asentado.
     fn vale(&self, real: &Estado, deps: u8) -> bool {
-        let trazo = |e: &Estado| (e.alfa_r, e.alfa_t, e.tapa, e.junta, e.inglete);
+        let trazo = |e: &Estado| (e.alfa_r, e.alfa_t, e.tapa, e.junta, e.inglete, e.mezcla);
+        let patron = |p: &Option<Arc<Patron>>| p.as_ref().map(Arc::as_ptr);
+        let patrones = |e: &Estado| (patron(&e.patron_r), patron(&e.patron_t), e.mascara.as_ref().map(Arc::as_ptr));
         let fuente = |e: &Estado| (e.cuerpo, e.fuente.map(|f| f as *const Fuente));
         self.ctm == real.ctm
             && trazo(self) == trazo(real)
+            && patrones(self) == patrones(real)
             && (self.modo, self.texto) == (real.modo, real.texto)
             && self.guion == real.guion
             && self.recorta == real.recorta
@@ -183,6 +203,10 @@ pub enum Tipo {
     Trazo,
     /// `a..b` son cajas, no subtrazados.
     Cajas,
+    /// Un grupo de transparencia: las piezas hasta `b`, que vienen justo detrás, se pintan aparte y se funden como un todo.
+    Grupo,
+    /// Un grupo que al final no hacía falta.
+    Nada,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -198,6 +222,46 @@ pub struct Pieza {
     pub recorte: u32,
     /// Índice en `Tramo::pinturas` más uno. Cero si el color es uniforme.
     pub pintura: u32,
+    /// Índice en `Tramo::efectos` más uno. Cero si se pone encima sin más.
+    pub efecto: u32,
+}
+
+/// Modos de mezcla (ISO 32000-2, 11.3.5).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Modo {
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+    /// No es de la especificación: suma lo que cubre cada uno. Para trozos que encajan sin solaparse.
+    Suma,
+}
+/// Cómo se funde una pieza con lo que hay debajo.
+pub struct Efecto {
+    pub modo: Modo,
+    pub mascara: Option<Arc<Mascara>>,
+}
+/// Máscara suave.
+pub struct Mascara {
+    pub tramo: Tramo,
+    /// Cuenta la luminosidad, no la opacidad.
+    pub luminosidad: bool,
+    /// Luminosidad de lo que el grupo no tapa.
+    pub fondo: f32,
+    /// Función de transferencia, en puntos repartidos de 0 a 1.
+    pub traslado: Option<Vec<f32>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -240,8 +304,18 @@ pub struct Tramo {
     pub estilos: Vec<Estilo>,
     pub recortes: Vec<Arc<Recorte>>,
     pub pinturas: Vec<Arc<Pintura>>,
+    pub efectos: Vec<Efecto>,
 }
 impl Tramo {
+    /// Todas las pinturas, también las de las máscaras.
+    pub fn todas<'a>(&'a self, sal: &mut Vec<&'a Pintura>) {
+        sal.extend(self.pinturas.iter().map(|p| &**p));
+        self.efectos.iter().filter_map(|e| e.mascara.as_ref()).for_each(|m| m.tramo.todas(sal));
+    }
+    /// Si algo se mezcla con lo que tiene debajo, y por tanto no se puede pintar en una capa aparte.
+    pub fn mezcla(&self) -> bool {
+        self.efectos.iter().any(|e| e.modo != Modo::Normal)
+    }
     /// Lo deja como nuevo, pero con su memoria.
     pub fn vaciar(&mut self) {
         self.pts.clear();
@@ -252,6 +326,7 @@ impl Tramo {
         self.estilos.clear();
         self.recortes.clear();
         self.pinturas.clear();
+        self.efectos.clear();
     }
 }
 /// Puntos del subtrazado `i` y si está cerrado.
@@ -329,13 +404,17 @@ pub struct Contexto<'a> {
     /// Tamaño del lienzo en píxeles.
     pub w: usize,
     pub h: usize,
-    pub imagenes: Guardadas,
-    /// Bytes sin comprimir a partir de los cuales una imagen se reduce sin guardarla.
-    pub imagen_enorme: u64,
+    /// Matriz con la que empieza el contenido.
+    pub base: Matriz,
+    pub comun: Arc<Comun>,
 }
 impl<'a> Contexto<'a> {
     pub fn nuevo(doc: &'a Documento, recursos: Obj, w: usize, h: usize) -> Self {
-        Contexto { doc, recursos, w, h, imagenes: Default::default(), imagen_enorme: 48 << 20 }
+        Contexto { doc, recursos, w, h, base: IDENTIDAD, comun: Arc::default() }
+    }
+    /// Otro lienzo de la misma página.
+    pub fn de(&self, w: usize, h: usize) -> Contexto<'a> {
+        Contexto { doc: self.doc, recursos: Obj::Nulo, w, h, base: IDENTIDAD, comun: self.comun.clone() }
     }
 }
 
@@ -492,6 +571,10 @@ enum Elem {
 pub struct Interprete<'a> {
     cx: &'a Contexto<'a>,
     recursos: Obj,
+    /// Matriz con la que empieza el contenido en curso: de ella parten las de los patrones.
+    base: Matriz,
+    /// Se pinta con el color de fuera, y los operadores de color no cuentan.
+    sin_color: bool,
     e: Estado,
     pila: Vec<Estado>,
     t: Tramo,
@@ -503,8 +586,11 @@ pub struct Interprete<'a> {
     hay_punto: bool,
     /// El subtrazado en curso se ha salido de LEJOS.
     fuera: bool,
-    /// El path en curso con toda su precisión, solo si hay guiones: (empieza subtrazado, x, y).
+    /// El path en curso con toda su precisión, si hay guiones o un punto muy lejano: (empieza subtrazado, x, y).
     poli: Vec<(bool, f64, f64)>,
+    con_poli: bool,
+    /// Bordes de la celda de patrón que se está dibujando, si encaja con sus vecinas.
+    celda: Option<costuras::Celda>,
     nums: [f64; 32],
     nn: usize,
     nombre: (usize, usize),
@@ -514,13 +600,15 @@ pub struct Interprete<'a> {
     nivel: u32,
     estilo: Option<u32>,
     idx_recorte: Option<u32>,
+    idx_efecto: Option<u32>,
     fuente_vista: (Vec<u8>, Option<&'static Fuente>),
     deps: u8,
     parches: Vec<u32>,
     primero: Option<Primero>,
     quiere_previo: bool,
-    /// Ha hecho falta algo del estado real que no se puede parchear.
+    /// Ha hecho falta algo del estado real que no se puede parchear, o hay un fallo.
     perdido: bool,
+    fallo: Option<Error>,
 }
 
 impl<'a> Interprete<'a> {
@@ -532,6 +620,8 @@ impl<'a> Interprete<'a> {
         Interprete {
             cx,
             recursos: cx.recursos.clone(),
+            base: cx.base,
+            sin_color: false,
             e,
             pila,
             ini: 0,
@@ -541,6 +631,8 @@ impl<'a> Interprete<'a> {
             fuera: false,
             t: Tramo { pts: previo.pts, subs: previo.subs, ..Tramo::default() },
             poli: previo.poli,
+            con_poli: false,
+            celda: None,
             nums: [0.0; 32],
             nn: 0,
             nombre: (0, 0),
@@ -549,12 +641,14 @@ impl<'a> Interprete<'a> {
             nivel: 0,
             estilo: None,
             idx_recorte: None,
+            idx_efecto: None,
             fuente_vista: (Vec::new(), None),
             deps: 0,
             parches: Vec::new(),
             primero: None,
             quiere_previo: false,
             perdido: false,
+            fallo: None,
         }
     }
 
@@ -630,6 +724,9 @@ impl<'a> Interprete<'a> {
                     }
                     self.operador(k, b, base, exacto)?;
                     if self.perdido {
+                        if let Some(e) = self.fallo.take() {
+                            return Err(e);
+                        }
                         break;
                     }
                     self.nn = 0;
@@ -870,7 +967,7 @@ impl<'a> Interprete<'a> {
                     let e = std::mem::replace(&mut self.e, self.pila.pop().unwrap());
                     (self.e.tm, self.e.tlm, self.e.recorta) = (e.tm, e.tlm, e.recorta);
                     self.e.her = self.e.her & !her::TEXTO | e.her & her::TEXTO;
-                    (self.estilo, self.idx_recorte) = (None, None);
+                    self.olvidar_indices();
                 } else if !exacto {
                     self.perdido = true;
                 }
@@ -905,13 +1002,19 @@ impl<'a> Interprete<'a> {
             K if nn >= 4 => self.color_de(true, &v[..4]),
             CS | CSS => {
                 let n = self.espacio(&b[self.nombre.0..self.nombre.1])?;
+                if n >= PATRON as usize {
+                    self.espacio_de_patrones(k == CS, n as u8);
+                    return Ok(());
+                }
                 self.color_de(k == CS, if n == 4 { &[0.0, 0.0, 0.0, 1.0] } else { &[0.0; 3][..n] });
             }
             SC | SCN | SCC | SCNN => {
                 let trazo = k == SC || k == SCN;
                 let (n, bit) = if trazo { (self.e.comp_t, her::ESPACIO_T) } else { (self.e.comp_r, her::ESPACIO_R) };
                 self.deps |= self.e.her & bit;
-                if nn >= n as usize {
+                if n >= PATRON {
+                    self.patron(trazo, b, &v[..(n - PATRON) as usize])?;
+                } else if nn >= n as usize {
                     self.color(trazo, &v[..n as usize]);
                 } else if exacto {
                     return error("número de componentes de color inválido");
@@ -950,7 +1053,7 @@ impl<'a> Interprete<'a> {
             TS if nn >= 1 => self.e.texto[4] = v[0],
             TR if nn >= 1 => self.e.modo = v[0] as u8,
             DO => self.formulario(b)?,
-            SH => return error("Galgo todavía no dibuja sombreados"),
+            SH => self.sombreado(b)?,
             BI => return error("Galgo todavía no dibuja imágenes en línea"),
             _ => {} // marcas, BX/EX y operadores desconocidos o con operandos de menos
         }
@@ -962,8 +1065,11 @@ impl<'a> Interprete<'a> {
     /// Añade un punto al subtrazado en curso.
     #[inline(always)]
     fn poner(&mut self, x: f64, y: f64) {
+        if x.abs().max(y.abs()) >= LEJOS {
+            self.guardar_poli();
+        }
         self.poner_suelto(x, y);
-        if self.e.guion.is_some() {
+        if self.con_poli || self.e.guion.is_some() {
             self.poli.push((false, x, y));
         }
     }
@@ -1006,9 +1112,12 @@ impl<'a> Interprete<'a> {
     }
     #[inline(always)]
     fn empezar(&mut self, x: f64, y: f64) {
+        if x.abs().max(y.abs()) >= LEJOS {
+            self.guardar_poli();
+        }
         self.empezar_suelto(x, y);
         (self.origen, self.hay_punto) = ((x, y), true);
-        if self.e.guion.is_some() {
+        if self.con_poli || self.e.guion.is_some() {
             self.poli.push((true, x, y));
         }
     }
@@ -1061,7 +1170,7 @@ impl<'a> Interprete<'a> {
         if self.fuera {
             self.poner_lejos(self.origen.0, self.origen.1);
         }
-        if self.e.guion.is_some() {
+        if self.con_poli || self.e.guion.is_some() {
             self.poli.push((false, self.origen.0, self.origen.1));
         }
         self.actual = self.origen;
@@ -1093,27 +1202,35 @@ impl<'a> Interprete<'a> {
         let (a, b, n0) = (self.ini, self.t.subs.len() as u32, self.t.piezas.len());
         // El primero se apunta aunque esté vacío: puede acabar un path del trozo anterior.
         let primero = self.primero.is_none();
+        let lleno = if self.con_poli && (regla.is_some() || self.e.recorta.is_some()) { self.cerrar_lejanos(a, b) } else { (a, b) };
+        let (regla_r, trazo_liso) = (regla.or(self.e.recorta), !(trazo && self.e.guion.is_some()));
+        let girado = regla_r.is_some() && regla != Some(true) && self.e.recorta != Some(true) && trazo_liso && self.orientar(lleno.0, lleno.1);
+        let lleno = if regla_r.is_some() { self.alargar(lleno.0, lleno.1) } else { lleno };
         if b > a || primero {
+            if primero && (self.e.patron_r.is_some() || self.e.patron_t.is_some()) {
+                // Dentro del patrón se interpretan otros paths: que ninguno pase por el primero.
+                self.primero = Some(Primero { subs: a..b, piezas: n0..n0, indivisible: true });
+            }
             if let Some(par) = regla {
-                self.pieza(if par { Tipo::RellenoPar } else { Tipo::Relleno }, a, b);
+                self.pieza(if par { Tipo::RellenoPar } else { Tipo::Relleno }, lleno.0, lleno.1);
             }
             if trazo {
-                let (a, b) = self.con_guiones(a, b);
-                self.pieza(Tipo::Trazo, a, b);
+                self.trazar(a, b);
             }
         }
         if primero {
-            let indivisible = self.e.recorta.is_some() || (trazo && (regla.is_some() || self.e.guion.is_some()));
+            let indivisible = self.primero.is_some() || self.e.recorta.is_some() || self.con_poli || girado || lleno != (a, b) || (trazo && (regla.is_some() || self.e.guion.is_some()));
             self.primero = Some(Primero { subs: a..b, piezas: n0..self.t.piezas.len(), indivisible });
         }
         if let Some(par) = self.e.recorta.take() {
-            self.recortar(a, b, par);
+            self.recortar(lleno.0, lleno.1, par);
         }
         self.olvidar_path();
     }
     fn olvidar_path(&mut self) {
         self.ini = self.t.subs.len() as u32;
         self.hay_punto = false;
+        self.con_poli = false;
         self.poli.clear();
     }
 
@@ -1129,6 +1246,17 @@ impl<'a> Interprete<'a> {
         i
     }
     fn pieza(&mut self, tipo: Tipo, a: u32, b: u32) {
+        let patron = if tipo == Tipo::Trazo { &self.e.patron_t } else { &self.e.patron_r };
+        if let Some(p) = patron.clone() {
+            if let Err(e) = self.pieza_con_patron(&p, tipo, a, b) {
+                (self.perdido, self.fallo) = (true, Some(e));
+            }
+            return;
+        }
+        self.pieza_lisa(tipo, a, b);
+    }
+    fn pieza_lisa(&mut self, tipo: Tipo, a: u32, b: u32) {
+        let efecto = self.efecto_actual();
         let recorte = self.recorte_actual();
         let trazo = tipo == Tipo::Trazo;
         let estilo = if trazo { self.estilo_actual(1.0) } else { 0 };
@@ -1137,7 +1265,7 @@ impl<'a> Interprete<'a> {
         if h != 0 {
             self.parches.push(self.t.piezas.len() as u32);
         }
-        self.t.piezas.push(Pieza { tipo, her: h, a, b, color: [c[0], c[1], c[2], alfa], estilo, recorte, pintura: 0 });
+        self.t.piezas.push(Pieza { tipo, her: h, a, b, color: [c[0], c[1], c[2], alfa], estilo, recorte, pintura: 0, efecto });
     }
     fn estilo_actual(&mut self, tono: f32) -> u32 {
         if let Some(i) = self.estilo {
@@ -1155,6 +1283,21 @@ impl<'a> Interprete<'a> {
         self.estilo = None;
         let total: f64 = tramos.iter().sum();
         self.e.guion = (total > 0.0 && total.is_finite()).then(|| Arc::new(Guion { tramos, fase }));
+    }
+    fn trazar(&mut self, a: u32, b: u32) {
+        let Some((a, b)) = self.contorno_enorme(a, b) else {
+            let (a, b) = self.con_guiones(a, b);
+            let (a, b) = self.alargar_trazo(a, b);
+            return self.pieza(Tipo::Trazo, a, b);
+        };
+        let (a, b) = self.alargar(a, b);
+        // Pasa a ser un relleno, con todo lo demás del trazo.
+        let e = self.e.clone();
+        (self.e.relleno, self.e.alfa_r, self.e.patron_r) = (e.trazo, e.alfa_t, e.patron_t.clone());
+        self.e.her = e.her & !her::RELLENO | if e.her & her::TRAZO != 0 { her::RELLENO } else { 0 };
+        self.perdido |= e.her & her::TRAZO != 0; // el parche sería del color equivocado
+        self.pieza(Tipo::Relleno, a, b);
+        self.e = e;
     }
     /// Aplica los guiones a los subtrazados `a..b`: devuelve los que hay que trazar.
     fn con_guiones(&mut self, a: u32, b: u32) -> (u32, u32) {
@@ -1281,9 +1424,18 @@ impl<'a> Interprete<'a> {
         let lim = [previa[2] as f32, previa[3] as f32];
         let entero = |i: usize| (c[i] - c[i].round()).abs() < 1.0 / 512.0 || c[i] <= previa[i % 2] as f32 && i < 2 || i >= 2 && c[i] >= lim[i % 2];
         let recto = b == a + 1 && pts.len() == 4 && es_rectangulo(pts) && (0..4).all(entero);
+        // Si el borde no pasa por la zona útil, o lo tapa todo o nada.
+        let vueltas = if recto { None } else { self.sin_borde(a, b, previa) };
+        if let Some(n) = vueltas {
+            if if par { n % 2 == 0 } else { n == 0 } {
+                self.e.recorte = Some(Arc::new(Recorte { caja: [0; 4], forma: None, padre: None, mascara: OnceLock::new() }));
+                self.idx_recorte = None;
+            }
+            return;
+        }
         let caja = if recto { c.map(|v| v.round() as i32) } else { [c[0].floor() as i32, c[1].floor() as i32, c[2].ceil() as i32, c[3].ceil() as i32] };
         let caja = [caja[0].max(previa[0]), caja[1].max(previa[1]), caja[2].min(previa[2]), caja[3].min(previa[3])];
-        let forma = (!recto && !pts.is_empty()).then(|| Forma {
+        let forma = (!recto && !pts.is_empty()).then(|| Contorno {
             pts: pts.to_vec(),
             subs: self.t.subs[a as usize..b as usize].iter().map(|s| s - p0 as u32).collect(),
             par,
@@ -1309,36 +1461,19 @@ impl<'a> Interprete<'a> {
         let mut f = [0f32; 4];
         f.iter_mut().zip(v).for_each(|(f, &v)| *f = v as f32);
         let c = a_rgb(&f[..v.len().min(4)]);
+        if self.sin_color {
+            return;
+        }
         if trazo {
-            self.e.trazo = c;
+            (self.e.trazo, self.e.patron_t) = (c, None);
             self.e.her &= !her::TRAZO;
         } else {
-            self.e.relleno = c;
+            (self.e.relleno, self.e.patron_r) = (c, None);
             self.e.her &= !her::RELLENO;
         }
     }
     fn recurso(&self, clase: &str, nombre: &[u8]) -> Res<Obj> {
-        // Los nombres pueden llevar escapes #xx.
-        let hex = |c: Option<&u8>| c.and_then(|&c| (c as char).to_digit(16));
-        let (mut n, mut i) = (Vec::with_capacity(nombre.len()), 0);
-        while i < nombre.len() {
-            match (nombre[i], hex(nombre.get(i + 1)), hex(nombre.get(i + 2))) {
-                (b'#', Some(a), Some(b)) => {
-                    n.push((a * 16 + b) as u8);
-                    i += 3;
-                }
-                (c, ..) => {
-                    n.push(c);
-                    i += 1;
-                }
-            }
-        }
-        let doc = self.cx.doc;
-        let Some(r) = self.recursos.dic() else { return Ok(Obj::Nulo) };
-        match doc.get(r, clase)?.dic() {
-            Some(d) => doc.resolver(d.0.iter().rev().find(|(k, _)| **k == n[..]).map_or(&Obj::Nulo, |(_, v)| v)),
-            None => Ok(Obj::Nulo),
-        }
+        self.cx.doc.resolver(&recurso(self.cx.doc, &self.recursos, clase, nombre)?)
     }
     /// Cuántas componentes tiene un espacio de color.
     fn espacio(&mut self, nombre: &[u8]) -> Res<usize> {
@@ -1346,28 +1481,18 @@ impl<'a> Interprete<'a> {
             b"DeviceGray" => Ok(1),
             b"DeviceRGB" => Ok(3),
             b"DeviceCMYK" => Ok(4),
-            b"Pattern" => error("Galgo todavía no dibuja patrones"),
-            n => self.componentes(self.recurso("ColorSpace", n)?),
-        }
-    }
-    fn componentes(&self, o: Obj) -> Res<usize> {
-        let doc = self.cx.doc;
-        let familia = match &o {
-            Obj::Lista(l) if !l.is_empty() => doc.resolver(&l[0])?,
-            o => o.clone(),
-        };
-        for (n, k) in [("DeviceGray", 1), ("CalGray", 1), ("DeviceRGB", 3), ("CalRGB", 3), ("DeviceCMYK", 4)] {
-            if familia.es_nombre(n) {
-                return Ok(k);
+            b"Pattern" => Ok(PATRON as usize),
+            n => {
+                let (o, doc) = (self.recurso("ColorSpace", n)?, self.cx.doc);
+                match o.lista() {
+                    _ if o.es_nombre("Pattern") => Ok(PATRON as usize),
+                    Some(l) if !l.is_empty() && doc.resolver(&l[0])?.es_nombre("Pattern") => {
+                        Ok(PATRON as usize + if l.len() > 1 { componentes(doc, doc.resolver(&l[1])?)? } else { 0 })
+                    }
+                    _ => componentes(doc, o),
+                }
             }
         }
-        if let (true, Obj::Lista(l)) = (familia.es_nombre("ICCBased"), &o) {
-            let p = doc.resolver(l.get(1).unwrap_or(&Obj::Nulo))?;
-            if let Some(n @ (1 | 3 | 4)) = p.dic().map_or(Ok(Obj::Nulo), |d| doc.get(d, "N"))?.ent() {
-                return Ok(n as usize);
-            }
-        }
-        error("Galgo todavía no conoce ese espacio de color")
     }
     fn estado_grafico(&mut self, b: &[u8]) -> Res<()> {
         let o = self.recurso("ExtGState", &b[self.nombre.0..self.nombre.1])?;
@@ -1397,16 +1522,19 @@ impl<'a> Interprete<'a> {
                         Some(l) => doc.resolver(l.first().unwrap_or(&Obj::Nulo))?,
                         None => v,
                     };
-                    if !m.es_nombre("Normal") && !m.es_nombre("Compatible") {
-                        return error("Galgo todavía no conoce los modos de mezcla");
+                    self.e.mezcla = modo_de_mezcla(&m);
+                }
+                (b"SMask", _) => {
+                    self.e.mascara = match v.dic() {
+                        Some(d) => Some(Arc::new(self.mascara_suave(d)?)),
+                        None => None,
                     }
                 }
-                (b"SMask", _) if !v.es_nombre("None") => return error("Galgo todavía no conoce las máscaras suaves"),
                 (b"Font", _) => return error("Galgo todavía no acepta fuentes en ExtGState"),
                 _ => {}
             }
         }
-        self.estilo = None;
+        (self.estilo, self.idx_efecto) = (None, None);
         Ok(())
     }
 
@@ -1452,7 +1580,7 @@ impl<'a> Interprete<'a> {
         let m = [c * tz * trm[0], c * tz * trm[1], c * trm[2], c * trm[3], ts * trm[2] + trm[4], ts * trm[3] + trm[5]];
         let u = (trm[0], trm[1]);
         let det = (m[0] * m[3] - m[1] * m[2]).abs();
-        let menudo = det < CUERPO_MINIMO * CUERPO_MINIMO;
+        let menudo = det < CUERPO_MINIMO * CUERPO_MINIMO && self.e.patron_r.is_none();
         let visible = self.e.modo != 3;
         let (sub0, caja0) = (self.t.subs.len() as u32, self.t.cajas.len() as u32);
         let mut x = 0.0f64; // avance acumulado, en el espacio de texto
@@ -1499,8 +1627,7 @@ impl<'a> Interprete<'a> {
                 self.pieza(Tipo::Relleno, sub0, n);
             }
             if matches!(self.e.modo, 1 | 2) {
-                let (a, b) = self.con_guiones(sub0, n);
-                self.pieza(Tipo::Trazo, a, b);
+                self.trazar(sub0, n);
             }
             self.olvidar_path(); // dentro de BT no puede haber un path a medias
         }
@@ -1550,10 +1677,10 @@ impl<'a> Interprete<'a> {
     /// Las cajas desde `a`. Si la pieza anterior también son cajas y del mismo color, se alarga.
     fn pieza_de_cajas(&mut self, a: u32) {
         let n = self.t.cajas.len() as u32;
-        let (c, h, recorte) = (self.e.relleno, self.e.her & her::RELLENO, self.recorte_actual());
+        let (c, h, recorte, efecto) = (self.e.relleno, self.e.her & her::RELLENO, self.recorte_actual(), self.efecto_actual());
         let color = [c[0], c[1], c[2], self.e.alfa_r];
         match self.t.piezas.last_mut() {
-            Some(p) if (p.tipo, p.b, p.color, p.her, p.recorte) == (Tipo::Cajas, a, color, h, recorte) => p.b = n,
+            Some(p) if (p.tipo, p.b, p.color, p.her, p.recorte, p.efecto) == (Tipo::Cajas, a, color, h, recorte, efecto) => p.b = n,
             _ => self.pieza(Tipo::Cajas, a, n),
         }
     }
@@ -1579,7 +1706,7 @@ impl<'a> Interprete<'a> {
         let n = match &cs {
             _ if plantilla => 1,
             Obj::Lista(l) if l.len() >= 4 && doc.resolver(&l[0])?.es_nombre("Indexed") => {
-                let k = self.componentes(doc.resolver(&l[1])?)?;
+                let k = componentes(doc, doc.resolver(&l[1])?)?;
                 let t = match doc.resolver(&l[3])? {
                     Obj::Cadena(c) => c.to_vec(),
                     Obj::Flujo(f) => doc.datos(&f)?,
@@ -1593,7 +1720,7 @@ impl<'a> Interprete<'a> {
                 paleta = Some(t.chunks_exact(k).map(color).collect());
                 1
             }
-            _ => self.componentes(cs)?,
+            _ => componentes(doc, cs)?,
         };
         if gris && (n != 1 || paleta.is_some()) {
             return error("la máscara de una imagen no es gris");
@@ -1626,8 +1753,7 @@ impl<'a> Interprete<'a> {
             };
             (Some(m), alfa)
         };
-        // Un path a medias alrededor de un Do no es válido: se pierde.
-        self.olvidar_path();
+        self.perder_path();
         let m = self.e.ctm;
         let det = m[0] * m[3] - m[1] * m[2];
         if !(m.iter().all(|v| v.is_finite()) && (1e-100..1e100).contains(&det.abs())) {
@@ -1635,9 +1761,11 @@ impl<'a> Interprete<'a> {
         }
         let a = self.ini;
         self.rectangulo(0.0, 0.0, 1.0, 1.0);
-        self.pieza(Tipo::Relleno, a, a + 1);
-        self.t.pinturas.push(Arc::new(Pintura::Imagen(Imagen { color, alfa, m, lista: OnceLock::new() })));
-        self.t.piezas.last_mut().unwrap().pintura = self.t.pinturas.len() as u32;
+        let plantilla = color.is_none() && self.e.patron_r.is_some();
+        if plantilla {
+            return error("Galgo todavía no pinta plantillas con patrones");
+        }
+        self.pieza_pintada(Tipo::Relleno, a, a + 1, Pintura::Imagen(Imagen { color, alfa, m, lista: OnceLock::new() }));
         self.olvidar_path();
         Ok(())
     }
@@ -1645,55 +1773,60 @@ impl<'a> Interprete<'a> {
     fn formulario(&mut self, b: &[u8]) -> Res<()> {
         let o = self.recurso("XObject", &b[self.nombre.0..self.nombre.1])?;
         let Obj::Flujo(fl) = &o else { return Ok(()) };
-        let doc = self.cx.doc;
-        if doc.get(&fl.dic, "Subtype")?.es_nombre("Image") {
+        if self.cx.doc.get(&fl.dic, "Subtype")?.es_nombre("Image") {
             return self.imagen(fl);
         }
-        if self.nivel > 64 {
-            return error("formularios demasiado anidados");
-        }
-        if fl.dic.tiene("Group") && (self.e.alfa_r, self.e.alfa_t) != (1.0, 1.0) {
-            return error("Galgo todavía no conoce los grupos de transparencia");
-        }
-        let nums = |d: &Dic, k: &str| -> Res<Vec<f64>> {
-            let o = doc.get(d, k)?;
-            o.lista().unwrap_or(&[]).iter().map(|x| Ok(doc.resolver(x)?.num().unwrap_or(0.0))).collect()
-        };
-        let (matriz, bbox, propios) = (nums(&fl.dic, "Matrix")?, nums(&fl.dic, "BBox")?, doc.get(&fl.dic, "Resources")?);
-        let mut d = doc.datos(fl)?;
-        let n = d.len() + 1;
-        d.resize(n + MARGEN, b' ');
-
-        let guardado = (self.e.clone(), self.recursos.clone(), self.nombre);
-        let vista = std::mem::take(&mut self.fuente_vista);
-        let pila = self.pila.len();
-        if let Ok(m) = matriz.try_into() {
-            self.e.ctm = componer(&m, &self.e.ctm);
-        }
-        if propios.dic().is_some() {
-            self.recursos = propios;
-        }
-        // Un path a medias alrededor de un Do no es válido: se pierde.
-        self.olvidar_path();
-        (self.e.recorta, self.estilo, self.idx_recorte) = (None, None, None);
-        if let [x0, y0, x1, y1] = bbox[..] {
-            self.rectangulo(x0, y0, x1 - x0, y1 - y0);
-            self.e.recorta = Some(false);
-            self.pintar(None, false);
-        }
-        self.nn = 0;
-        self.arreglo.clear();
-        self.letras.clear();
-        self.nivel += 1;
-        self.ejecutar(&d, n, true)?;
-        self.nivel -= 1;
-        self.pila.truncate(pila);
-        (self.e, self.recursos, self.nombre) = guardado;
-        self.fuente_vista = vista;
-        self.olvidar_path();
-        (self.e.recorta, self.estilo, self.idx_recorte) = (None, None, None);
-        Ok(())
+        self.forma(fl)
     }
+}
+
+/// Un recurso, tal como está en su diccionario.
+fn recurso(doc: &Documento, recursos: &Obj, clase: &str, nombre: &[u8]) -> Res<Obj> {
+    // Los nombres pueden llevar escapes #xx.
+    let hex = |c: Option<&u8>| c.and_then(|&c| (c as char).to_digit(16));
+    let (mut n, mut i) = (Vec::with_capacity(nombre.len()), 0);
+    while i < nombre.len() {
+        match (nombre[i], hex(nombre.get(i + 1)), hex(nombre.get(i + 2))) {
+            (b'#', Some(a), Some(b)) => {
+                n.push((a * 16 + b) as u8);
+                i += 3;
+            }
+            (c, ..) => {
+                n.push(c);
+                i += 1;
+            }
+        }
+    }
+    let Some(r) = recursos.dic() else { return Ok(Obj::Nulo) };
+    let d = doc.get(r, clase)?;
+    Ok(d.dic().and_then(|d| d.0.iter().rev().find(|(k, _)| **k == n[..])).map_or(Obj::Nulo, |(_, v)| v.clone()))
+}
+
+/// Cuántas componentes tiene un espacio de color.
+pub fn componentes(doc: &Documento, o: Obj) -> Res<usize> {
+    let familia = match &o {
+        Obj::Lista(l) if !l.is_empty() => doc.resolver(&l[0])?,
+        o => o.clone(),
+    };
+    for (n, k) in [("DeviceGray", 1), ("CalGray", 1), ("DeviceRGB", 3), ("CalRGB", 3), ("DeviceCMYK", 4)] {
+        if familia.es_nombre(n) {
+            return Ok(k);
+        }
+    }
+    if let (true, Obj::Lista(l)) = (familia.es_nombre("ICCBased"), &o) {
+        let p = doc.resolver(l.get(1).unwrap_or(&Obj::Nulo))?;
+        if let Some(n @ (1 | 3 | 4)) = p.dic().map_or(Ok(Obj::Nulo), |d| doc.get(d, "N"))?.ent() {
+            return Ok(n as usize);
+        }
+    }
+    error("Galgo todavía no conoce ese espacio de color")
+}
+
+fn modo_de_mezcla(o: &Obj) -> Modo {
+    use Modo::*;
+    let todos = [Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight, Difference, Exclusion, Hue, Saturation, Color, Luminosity];
+    // Uno desconocido es como si no estuviera.
+    todos.into_iter().find(|m| o.es_nombre(&format!("{m:?}"))).unwrap_or(Normal)
 }
 
 /// Cuatro puntos que forman un rectángulo paralelo a los ejes.

@@ -1,0 +1,262 @@
+//! Sombreados (ISO 32000-2, 8.7.4.5).
+use crate::contenido::{componentes, componer, invertir, Contexto, Matriz, IDENTIDAD};
+use crate::documento::{error, Documento, Error, Res};
+use crate::funcion::Funcion;
+use crate::hilos::paralelo;
+use crate::malla::{Datos, Malla};
+use crate::objeto::Obj;
+use crate::pintura::a_rgb;
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Colores de la tabla de una función de una variable.
+const TABLA: usize = 1025;
+
+pub struct Sombra {
+    clase: Clase,
+    pub bbox: Option<[f64; 4]>,
+    /// Color de donde no llega, si se usa como patrón.
+    fondo: Option<[f32; 3]>,
+}
+enum Clase {
+    /// Color en cada punto del dominio. La matriz lleva del sombreado al dominio.
+    Funcion { f: Funcion, inv: Matriz },
+    Axial { c: [f64; 4], ext: [bool; 2], tabla: Vec<[f32; 3]> },
+    Radial { c: [f64; 6], ext: [bool; 2], tabla: Vec<[f32; 3]> },
+    Malla(Datos),
+}
+
+/// Los valores de una función de una variable, o de los datos, como color.
+pub fn color(v: &[f64]) -> [f32; 3] {
+    let mut f = [0f32; 4];
+    f.iter_mut().zip(v).for_each(|(f, &v)| *f = v as f32);
+    a_rgb(&f[..v.len().min(4)])
+}
+
+impl Sombra {
+    pub fn leer(doc: &Documento, o: &Obj) -> Res<Sombra> {
+        let o = doc.resolver(o)?;
+        let Some(d) = o.dic() else { return error("sombreado inexistente") };
+        let nums = |k: &str| -> Res<Vec<f64>> { doc.get(d, k)?.lista().unwrap_or(&[]).iter().map(|x| Ok(doc.resolver(x)?.num().unwrap_or(0.0))).collect() };
+        let n = componentes(doc, doc.get(d, "ColorSpace")?)?;
+        let funcion = if d.tiene("Function") { Some(Funcion::leer_lista(doc, d.get("Function"))?) } else { None };
+        if funcion.as_ref().is_some_and(|f| f.n != n) {
+            return error("la función del sombreado no da un color");
+        }
+        let una = |f: Option<Funcion>| f.filter(|f| f.entradas() == 1).ok_or_else(|| Error("función de sombreado inválida".into()));
+        let tabla = |f: &Funcion, a: f64, b: f64| -> Vec<[f32; 3]> { f.tabla(a, b, TABLA).iter().map(|v| color(v)).collect() };
+        let recorrido = || -> Res<([bool; 2], [f64; 2])> {
+            let e = doc.get(d, "Extend")?;
+            let e = e.lista().unwrap_or(&[]);
+            let dom = nums("Domain")?;
+            Ok(([0, 1].map(|i| e.get(i) == Some(&Obj::Bool(true))), if dom.len() == 2 { [dom[0], dom[1]] } else { [0.0, 1.0] }))
+        };
+        let clase = match doc.get(d, "ShadingType")?.ent() {
+            Some(1) => {
+                let f = funcion.filter(|f| f.entradas() == 2).ok_or_else(|| Error("función de sombreado inválida".into()))?;
+                let m: Matriz = nums("Matrix")?.try_into().unwrap_or(IDENTIDAD);
+                let dom = nums("Domain")?;
+                let dom = if dom.len() == 4 { [[dom[0], dom[1]], [dom[2], dom[3]]] } else { [[0.0, 1.0]; 2] };
+                let Some(inv) = invertir(&m) else { return error("sombreado con una matriz inválida") };
+                return Ok(Sombra { clase: Clase::Funcion { f: f.con_dominio(dom), inv }, bbox: caja(nums("BBox")?), fondo: fondo(nums("Background")?) });
+            }
+            Some(t @ (2 | 3)) => {
+                let (ext, dom) = recorrido()?;
+                let tabla = tabla(&una(funcion)?, dom[0], dom[1]);
+                match (t, &nums("Coords")?[..]) {
+                    (2, &[a, b, c, d]) => Clase::Axial { c: [a, b, c, d], ext, tabla },
+                    (3, &[a, b, c, d, e, f]) if c >= 0.0 && f >= 0.0 => Clase::Radial { c: [a, b, c, d, e, f], ext, tabla },
+                    _ => return error("sombreado con unas coordenadas inválidas"),
+                }
+            }
+            Some(t @ (4 | 5)) => {
+                let Obj::Flujo(fl) = &o else { return error("malla sin datos") };
+                let ent = |k| Res::Ok(doc.get(d, k)?.ent().unwrap_or(0));
+                let (bc, bk, bf) = (ent("BitsPerCoordinate")?, ent("BitsPerComponent")?, ent("BitsPerFlag")?);
+                let columnas = if t == 5 { ent("VerticesPerRow")? } else { 0 };
+                let deco: Vec<[f64; 2]> = nums("Decode")?.chunks_exact(2).map(|p| [p[0], p[1]]).collect();
+                let k = if funcion.is_some() { 1 } else { n };
+                let validos = |v: i64, l: &[i64]| l.contains(&v);
+                if !validos(bc, &[1, 2, 4, 8, 12, 16, 24, 32]) || !validos(bk, &[1, 2, 4, 8, 12, 16]) || t == 4 && !validos(bf, &[2, 4, 8]) || deco.len() < 2 + k || t == 5 && !(2..1 << 24).contains(&columnas) {
+                    return error("malla inválida");
+                }
+                let tabla = match funcion {
+                    Some(f) => Some(tabla(&una(Some(f))?, deco[2][0], deco[2][1])),
+                    None => None,
+                };
+                Clase::Malla(Datos {
+                    flujo: fl.as_ref().clone(),
+                    columnas: columnas as usize,
+                    bits: [if t == 4 { bf as usize } else { 0 }, bc as usize, bk as usize],
+                    k,
+                    deco,
+                    tabla,
+                })
+            }
+            Some(6 | 7) => return error("Galgo todavía no dibuja mallas de parches"),
+            _ => return error("tipo de sombreado desconocido"),
+        };
+        Ok(Sombra { clase, bbox: caja(nums("BBox")?), fondo: fondo(nums("Background")?) })
+    }
+    pub fn malla(&self) -> Option<&Datos> {
+        if let Clase::Malla(d) = &self.clase { Some(d) } else { None }
+    }
+    fn es_cara(&self) -> bool {
+        matches!(&self.clase, Clase::Funcion { f, .. } if f.es_cara())
+    }
+    /// Colores de una fila de píxeles. Donde no llega, opacidad cero. `inv` lleva de la pantalla al sombreado.
+    fn fila(&self, inv: &Matriz, x0: usize, y: usize, sal: &mut [[f32; 4]]) {
+        let y = y as f64 + 0.5;
+        let punto = |m: &Matriz, i: usize| {
+            let x = (x0 + i) as f64 + 0.5;
+            (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+        };
+        let en = |t: &[[f32; 3]], s: f64| {
+            let s = s * (TABLA - 1) as f64;
+            let i = (s as usize).min(TABLA - 2);
+            let f = (s - i as f64) as f32;
+            let (a, b) = (t[i], t[i + 1]);
+            [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f, 1.0]
+        };
+        match &self.clase {
+            Clase::Funcion { f, inv: otra } => {
+                let m = componer(inv, otra);
+                let d = f.dominio();
+                let (mut x, mut y) = (Vec::with_capacity(sal.len()), Vec::with_capacity(sal.len()));
+                for i in 0..sal.len() {
+                    let p = punto(&m, i);
+                    x.push(p.0);
+                    y.push(p.1);
+                }
+                let dentro = |x: f64, y: f64| x >= d[0][0] && x <= d[0][1] && y >= d[1][0] && y <= d[1][1];
+                // Solo se calcula de la primera a la última que está dentro.
+                let Some(a) = (0..x.len()).find(|&i| dentro(x[i], y[i])) else { return sal.fill([0.0; 4]) };
+                let b = (a..x.len()).rfind(|&i| dentro(x[i], y[i])).unwrap() + 1;
+                let mut c = Vec::new();
+                f.evaluar(&[x[a..b].to_vec(), y[a..b].to_vec()], &mut c);
+                for (i, s) in sal.iter_mut().enumerate() {
+                    if i < a || i >= b || !dentro(x[i], y[i]) {
+                        *s = [0.0; 4];
+                        continue;
+                    }
+                    let mut v = [0f32; 4];
+                    v.iter_mut().zip(&c).for_each(|(v, c)| *v = c[i - a] as f32);
+                    let r = a_rgb(&v[..c.len().min(4)]);
+                    *s = [r[0], r[1], r[2], 1.0];
+                }
+            }
+            Clase::Axial { c, ext, tabla } => {
+                let (dx, dy) = (c[2] - c[0], c[3] - c[1]);
+                let l = dx * dx + dy * dy;
+                for (i, s) in sal.iter_mut().enumerate() {
+                    let p = punto(inv, i);
+                    let t = ((p.0 - c[0]) * dx + (p.1 - c[1]) * dy) / l;
+                    let fuera = t < 0.0 && !ext[0] || t > 1.0 && !ext[1] || t.is_nan();
+                    *s = if fuera { [0.0; 4] } else { en(tabla, t.clamp(0.0, 1.0)) };
+                }
+            }
+            Clase::Radial { c: [cx0, cy0, r0, cx1, cy1, r1], ext, tabla } => {
+                // El mayor s con radio no negativo cuya circunferencia pasa por el punto.
+                let (dx, dy, dr) = (cx1 - cx0, cy1 - cy0, r1 - r0);
+                let a = dx * dx + dy * dy - dr * dr;
+                for (i, sal) in sal.iter_mut().enumerate() {
+                    let p = punto(inv, i);
+                    let (px, py) = (p.0 - cx0, p.1 - cy0);
+                    let (b, q) = (px * dx + py * dy + r0 * dr, px * px + py * py - r0 * r0);
+                    let vale = |s: f64| s.is_finite() && r0 + s * dr >= 0.0 && (s >= 0.0 || ext[0]) && (s <= 1.0 || ext[1]);
+                    let s = if a.abs() < 1e-12 * (dr * dr) {
+                        [q / (2.0 * b), f64::NAN]
+                    } else {
+                        let d = (b * b - a * q).sqrt(); // NaN si no hay ninguna
+                        let (u, v) = ((b + d) / a, (b - d) / a);
+                        [u.max(v), u.min(v)]
+                    };
+                    *sal = match s.into_iter().find(|&s| vale(s)) {
+                        Some(s) => en(tabla, s.clamp(0.0, 1.0)),
+                        None => [0.0; 4],
+                    };
+                }
+            }
+            Clase::Malla(_) => sal.fill([0.0; 4]),
+        }
+    }
+}
+fn caja(v: Vec<f64>) -> Option<[f64; 4]> {
+    <[f64; 4]>::try_from(v).ok().map(|b| [b[0].min(b[2]), b[1].min(b[3]), b[0].max(b[2]), b[1].max(b[3])])
+}
+fn fondo(v: Vec<f64>) -> Option<[f32; 3]> {
+    (!v.is_empty()).then(|| color(&v))
+}
+
+/// Un sombreado puesto en la pantalla.
+pub struct Degradado {
+    sombra: Arc<Sombra>,
+    inv: Matriz,
+    /// Se usa como patrón: entonces cuentan el fondo y la caja.
+    patron: bool,
+    malla: Option<Arc<Malla>>,
+    /// Si la función es cara, todos los píxeles ya calculados.
+    lista: OnceLock<Vec<[u8; 4]>>,
+}
+impl Degradado {
+    pub fn nuevo(sombra: Arc<Sombra>, inv: Matriz, patron: bool, malla: Option<Arc<Malla>>) -> Degradado {
+        Degradado { sombra, inv, patron, malla, lista: OnceLock::new() }
+    }
+    pub fn es_grande(&self) -> bool {
+        self.malla.is_some() || self.sombra.es_cara()
+    }
+    pub fn preparar(&self, cx: &Contexto) -> Res<()> {
+        if let Some(m) = &self.malla {
+            return m.preparar(cx);
+        }
+        if self.sombra.es_cara() {
+            self.lista.get_or_init(|| {
+                // Lo que cuesta una fila cambia mucho de una a otra: mejor de pocas en pocas.
+                const FILAS: usize = 4;
+                let mut px = vec![[0u8; 4]; cx.w * cx.h];
+                let partes: Vec<_> = px.chunks_mut(cx.w * FILAS).map(Mutex::new).collect();
+                paralelo(
+                    partes.len(),
+                    || vec![[0f32; 4]; cx.w],
+                    |fila, i| {
+                        for (j, s) in partes[i].lock().unwrap().chunks_mut(cx.w).enumerate() {
+                            self.sombra.fila(&self.inv, 0, i * FILAS + j, fila);
+                            s.iter_mut().zip(&*fila).for_each(|(s, f)| *s = f.map(|v| (v * 255.0 + 0.5) as u8));
+                        }
+                    },
+                );
+                drop(partes);
+                px
+            });
+        }
+        Ok(())
+    }
+    pub fn fila(&self, cx_w: usize, x0: usize, y: usize, sal: &mut [[f32; 4]]) {
+        if let Some(m) = &self.malla {
+            m.fila(x0, y, sal);
+        } else if let Some(v) = self.lista.get() {
+            const K: f32 = 1.0 / 255.0;
+            sal.iter_mut().zip(&v[y * cx_w + x0..]).for_each(|(s, v)| *s = v.map(|v| v as f32 * K));
+        } else {
+            self.sombra.fila(&self.inv, x0, y, sal);
+        }
+        if !self.patron {
+            return;
+        }
+        if let Some(b) = self.sombra.bbox {
+            for (i, s) in sal.iter_mut().enumerate() {
+                let (x, y) = ((x0 + i) as f64 + 0.5, y as f64 + 0.5);
+                let m = &self.inv;
+                let (u, v) = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+                if !(u >= b[0] && u <= b[2] && v >= b[1] && v <= b[3]) {
+                    s[3] = 0.0;
+                }
+            }
+        }
+        if let Some(f) = self.sombra.fondo {
+            for s in sal {
+                let a = s[3];
+                *s = [0, 1, 2, 3].map(|i| if i < 3 { f[i] + (s[i] - f[i]) * a } else { 1.0 });
+            }
+        }
+    }
+}

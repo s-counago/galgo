@@ -33,7 +33,7 @@ fn main() {
         assert!(r.asentar(&e));
         ti += t.elapsed().as_secs_f64();
         let t = Instant::now();
-        pintor.pintar(&r.tramo, &r.tramo.piezas);
+        pintor.pintar(&r.tramo, 0..r.tramo.piezas.len());
         if r.abierto < r.tramo.subs.len() as u32 { pintor.acumular(&r.tramo, r.abierto, r.tramo.subs.len() as u32, Tipo::Relleno, None) }
         tp += t.elapsed().as_secs_f64();
         let t = Instant::now();

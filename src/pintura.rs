@@ -1,4 +1,4 @@
-//! Lo que pinta sin ser un color uniforme: de momento, imágenes.
+//! Lo que pinta sin ser un color uniforme: imágenes, sombreados y texturas.
 //!
 //! Una pintura da el color de cada píxel de una fila; la forma, el recorte y la opacidad los pone el pintor. Lo que cuesta
 //! se prepara una vez, con todos los núcleos, antes de pintar.
@@ -10,6 +10,8 @@ use crate::documento::{error, Documento, Error, Res};
 use crate::flujo::{descomprimir, Config, Destino, Tabla};
 use crate::hilos::paralelo;
 use crate::objeto::{Flujo, Obj};
+use crate::sombra::Degradado;
+use crate::textura::Estampa;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Con menos muestras que estas no compensa repartir el trabajo.
@@ -19,25 +21,36 @@ const GUARDAR: usize = 64 << 20;
 
 pub enum Pintura {
     Imagen(Imagen),
+    Degradado(Degradado),
+    Estampa(Estampa),
 }
 impl Pintura {
     /// Si conviene prepararla con todos los núcleos, y no varias a la vez.
     pub fn es_grande(&self) -> bool {
         match self {
             Pintura::Imagen(i) => i.color.iter().chain(&i.alfa).any(|m| m.w as u64 * m.h as u64 > PEQUENA as u64),
+            Pintura::Degradado(d) => d.es_grande(),
+            Pintura::Estampa(_) => false,
         }
     }
     /// Hay que llamarla antes de `fila`.
     pub fn preparar(&self, cx: &Contexto) -> Res<()> {
         match self {
             Pintura::Imagen(i) => i.preparar(cx),
+            Pintura::Degradado(d) => d.preparar(cx),
+            Pintura::Estampa(e) => e.preparar(cx),
         }
     }
-    /// Colores de los píxeles de la fila `y` desde la columna `x0`, sin premultiplicar. `color` es el uniforme de la pieza.
-    pub fn fila(&self, x0: usize, y: usize, color: &[f32; 4], sal: &mut [[f32; 4]]) {
-        sal.fill([color[0], color[1], color[2], 1.0]);
+    /// Colores de los píxeles de la fila `y` desde la columna `x0`, sin premultiplicar. `color` es el uniforme de la
+    /// pieza, y `w` el ancho del lienzo.
+    pub fn fila(&self, w: usize, x0: usize, y: usize, color: &[f32; 4], sal: &mut [[f32; 4]]) {
         match self {
-            Pintura::Imagen(i) => i.fila(x0, y, sal),
+            Pintura::Imagen(i) => {
+                sal.fill([color[0], color[1], color[2], 1.0]);
+                i.fila(x0, y, sal);
+            }
+            Pintura::Degradado(d) => d.fila(w, x0, y, sal),
+            Pintura::Estampa(e) => e.fila(x0, y, sal),
         }
     }
 }
@@ -234,7 +247,7 @@ impl Rejilla {
         }
         // Muestras por píxel en cada eje de la imagen.
         let (ru, rv) = (inv[0].hypot(inv[2]), inv[1].hypot(inv[3]));
-        let enorme = m.bytes_fila() as u64 * m.h as u64 > cx.imagen_enorme && ru.min(rv) >= 4.0 && m.al_vuelo(cx.doc)?;
+        let enorme = m.bytes_fila() as u64 * m.h as u64 > cx.comun.imagen_enorme && ru.min(rv) >= 4.0 && m.al_vuelo(cx.doc)?;
         if recta || girada {
             // Posición en la imagen de cada columna de la pantalla (o fila, si está girada), y al revés.
             let (a, b) = if recta { ([inv[0], inv[4]], [inv[3], inv[5]]) } else { ([inv[2], inv[4]], [inv[1], inv[5]]) };
@@ -335,7 +348,7 @@ impl Rejilla {
 /// Todas las muestras de la zona `z` (x0, y0, x1, y1).
 fn entera(cx: &Contexto, m: &Muestras, z: [usize; 4]) -> Res<Arc<Px>> {
     let clave = (m.flujo.pos, m.clave.is_some(), z);
-    if let Some((_, p, _)) = cx.imagenes.lock().unwrap().iter().find(|g| g.0 == clave) {
+    if let Some((_, p, _)) = cx.comun.imagenes.lock().unwrap().iter().find(|g| g.0 == clave) {
         return Ok(p.clone());
     }
     let (w, h) = (z[2] - z[0], z[3] - z[1]);
@@ -367,7 +380,7 @@ fn entera(cx: &Contexto, m: &Muestras, z: [usize; 4]) -> Res<Arc<Px>> {
         });
     }
     let p = Arc::new(if gris { Px::Uno(uno) } else { Px::Tres(tres) });
-    let mut g = cx.imagenes.lock().unwrap();
+    let mut g = cx.comun.imagenes.lock().unwrap();
     if g.iter().map(|x| x.2).sum::<usize>() + w * h < GUARDAR {
         g.push((clave, p.clone(), w * h));
     }
