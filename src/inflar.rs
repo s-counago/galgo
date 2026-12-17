@@ -60,15 +60,20 @@ enum Fase {
 }
 
 pub trait Simbolo: Copy {
+    /// Hay que comprobar que las distancias no se salgan del historial. Con marcadores no hace falta: los
+    /// `VENTANA` símbolos anteriores a la salida existen siempre.
+    const COMPROBAR: bool;
     fn de(b: u8) -> Self;
 }
 impl Simbolo for u8 {
+    const COMPROBAR: bool = true;
     #[inline(always)]
     fn de(b: u8) -> u8 {
         b
     }
 }
 impl Simbolo for u16 {
+    const COMPROBAR: bool = false;
     #[inline(always)]
     fn de(b: u8) -> u16 {
         b as u16
@@ -503,12 +508,13 @@ unsafe fn nucleo<S: Simbolo>(
 /// Un símbolo, o un literal y lo que le sigue, por el camino rápido: sin comprobar límites. Devuelve `true`, sin
 /// haber consumido nada, si toca algo que no es rutina (fin de bloque o datos inválidos).
 #[inline(always)]
-unsafe fn paso(z: &mut Bits, out: &mut *mut u16, lit: *const u32, dis: *const u32) -> bool {
+unsafe fn paso<S: Simbolo>(z: &mut Bits, out: &mut *mut S, base: *const S, lit: *const u32, dis: *const u32) -> bool {
+    let ancho = 16 / std::mem::size_of::<S>();
     let mut o = *out;
     z.recargar();
     let mut e = *lit.add((z.b & ((1 << TB_LIT) - 1)) as usize);
     if e & LITERAL != 0 {
-        o.write((e >> 16) as u8 as u16);
+        o.write(S::de((e >> 16) as u8));
         *out = o.add(1);
         z.quitar(e & 0xFF);
         return false;
@@ -524,7 +530,7 @@ unsafe fn paso(z: &mut Bits, out: &mut *mut u16, lit: *const u32, dis: *const u3
             return true;
         }
         if e & LITERAL != 0 {
-            o.write((e >> 16) as u8 as u16);
+            o.write(S::de((e >> 16) as u8));
             *out = o.add(1);
             y.quitar(e & 0xFF);
             *z = y;
@@ -549,14 +555,17 @@ unsafe fn paso(z: &mut Bits, out: &mut *mut u16, lit: *const u32, dis: *const u3
     let t = d & 0xFF;
     let dist = (d >> 16) as usize + ((y.b & ((1 << t) - 1)) >> (d >> 8 & 31)) as usize;
     y.quitar(t);
+    if S::COMPROBAR && dist > o.offset_from(base) as usize {
+        return true;
+    }
     *z = y;
     let f = o.add(largo);
-    if dist >= 8 {
+    if dist >= ancho {
         let mut a = o.sub(dist);
         loop {
             (o as *mut u128).write_unaligned((a as *const u128).read_unaligned());
-            a = a.add(8);
-            o = o.add(8);
+            a = a.add(ancho);
+            o = o.add(ancho);
             if o >= f {
                 break;
             }
@@ -568,16 +577,16 @@ unsafe fn paso(z: &mut Bits, out: &mut *mut u16, lit: *const u32, dis: *const u3
     false
 }
 
-/// Lo que necesita el camino rápido de un flujo con marcadores. Los `VENTANA` símbolos anteriores a la salida
-/// existen siempre, así que no hay distancia que se salga.
-pub struct Carril<'a> {
+/// Lo que necesita el camino rápido de un flujo.
+pub struct Carril<'a, S> {
     pub z: &'a mut Inflador,
     pub ent: *const u8,
     pub n: usize,
-    pub out: *mut u16,
-    pub lim: *mut u16,
+    pub base: *const S,
+    pub out: *mut S,
+    pub lim: *mut S,
 }
-impl Carril<'_> {
+impl<S: Simbolo> Carril<'_, S> {
     /// Cuántos pasos seguidos se pueden dar sin mirar los límites.
     unsafe fn holgura(&self, z: &Bits) -> usize {
         // Un paso gasta 48 bits como mucho y escribe 258 símbolos.
@@ -593,7 +602,7 @@ impl Carril<'_> {
 ///
 /// # Safety
 /// Lo mismo que `Inflador::decodificar`, para cada carril.
-pub unsafe fn decodificar_dos(a: &mut Carril, b: &mut Carril) -> bool {
+pub unsafe fn decodificar_dos<S: Simbolo>(a: &mut Carril<S>, b: &mut Carril<S>) -> bool {
     if a.z.fase != Fase::Huffman || b.z.fase != Fase::Huffman {
         return false;
     }
@@ -608,7 +617,7 @@ pub unsafe fn decodificar_dos(a: &mut Carril, b: &mut Carril) -> bool {
         algo = true;
         let (mut oa, mut ob) = (a.out, b.out);
         for _ in 0..k {
-            if paso(&mut za, &mut oa, la, da) || paso(&mut zb, &mut ob, lb, db) {
+            if paso(&mut za, &mut oa, a.base, la, da) || paso(&mut zb, &mut ob, b.base, lb, db) {
                 a.out = oa;
                 b.out = ob;
                 break 'fuera;
@@ -626,7 +635,7 @@ pub unsafe fn decodificar_dos(a: &mut Carril, b: &mut Carril) -> bool {
 ///
 /// # Safety
 /// Lo mismo que `Inflador::decodificar`.
-pub unsafe fn decodificar_uno(a: &mut Carril) {
+pub unsafe fn decodificar_uno<S: Simbolo>(a: &mut Carril<S>) {
     if a.z.fase != Fase::Huffman {
         return;
     }
@@ -639,7 +648,7 @@ pub unsafe fn decodificar_uno(a: &mut Carril) {
         }
         let mut oa = a.out;
         for _ in 0..k {
-            if paso(&mut za, &mut oa, la, da) {
+            if paso(&mut za, &mut oa, a.base, la, da) {
                 a.out = oa;
                 break 'fuera;
             }
@@ -647,6 +656,70 @@ pub unsafe fn decodificar_uno(a: &mut Carril) {
         a.out = oa;
     }
     a.z.bit = za.posicion(a.ent);
+}
+
+/// Decodifica todo lo que se pueda: cada bloque por el camino rápido y lo que no es rutina por el normal.
+///
+/// # Safety
+/// Lo mismo que `Inflador::decodificar`, con `c.n` como `n`.
+pub unsafe fn decodificar_bloques<S: Simbolo>(c: &mut Carril<S>, reserva: usize, meta: u64) -> Parada {
+    loop {
+        // Si el bloque no se puede abrir, que el camino normal diga por qué: con otra meta se quedaría parado.
+        let mut hasta = meta;
+        if c.z.abrir_bloque(c.ent, c.n, reserva, meta) {
+            decodificar_uno(c);
+            hasta = c.z.bit.min(meta);
+        }
+        let p = c.z.decodificar(c.ent, c.n, reserva, &mut c.out, c.lim, c.base, hasta);
+        if p != Parada::Bloque || c.z.bit >= meta {
+            return p;
+        }
+    }
+}
+
+/// ¿Empieza por una cabecera zlib sin diccionario?
+pub fn cabecera_zlib(e: &[u8]) -> bool {
+    e.len() >= 2 && e[0] & 15 == 8 && u16::from_be_bytes([e[0], e[1]]) % 31 == 0 && e[1] & 32 == 0
+}
+
+/// Descomprime de una vez un flujo zlib que ya está en memoria. `ent` acaba en `RELLENO` bytes de sobra.
+/// `None` si está corrupto o si pasa de `max` bytes. No comprueba el Adler-32.
+pub fn inflar_zlib(ent: &[u8], z: &mut Inflador, max: usize) -> Option<Vec<u8>> {
+    let mut sal = Vec::new();
+    inflar_zlib_en(ent, z, max, &mut sal).then_some(sal)
+}
+
+/// Igual, sobre un búfer que se reutiliza. Falso si falla.
+pub fn inflar_zlib_en(ent: &[u8], z: &mut Inflador, max: usize, sal: &mut Vec<u8>) -> bool {
+    sal.clear();
+    let Some(n) = ent.len().checked_sub(RELLENO) else { return false };
+    if !cabecera_zlib(&ent[..n]) {
+        return false;
+    }
+    sal.reserve((n * 4).clamp(1024, max.max(1024)) + COLA);
+    z.reiniciar(16);
+    loop {
+        let parada = unsafe {
+            let base = sal.as_mut_ptr();
+            let lim = base.add(sal.capacity() - COLA);
+            let mut c = Carril { z, ent: ent.as_ptr(), n, base, out: base.add(sal.len()), lim };
+            let p = decodificar_bloques(&mut c, 0, u64::MAX);
+            let hecho = c.out.offset_from(base) as usize;
+            sal.set_len(hecho);
+            p
+        };
+        if sal.len() > max {
+            return false;
+        }
+        match parada {
+            Parada::Fin => return true,
+            Parada::Lleno => {
+                let mas = sal.capacity().min(max + 1 + COLA).max(COLA * 2);
+                sal.reserve_exact(mas);
+            }
+            _ => return false,
+        }
+    }
 }
 
 impl Inflador {

@@ -8,7 +8,7 @@
 //! No hay lotes ni barreras: un hilo lento retrasa la entrega de su zona, pero los demás siguen decodificando
 //! mientras queden búferes. Si una zona no empieza donde acabó la anterior (falso positivo, bloques fijos o
 //! almacenados), se repite desde el punto bueno.
-use crate::inflar::{buscar_bloque, decodificar_uno, Carril, Inflador, Parada, COLA, RELLENO, RESERVA, VENTANA};
+use crate::inflar::{buscar_bloque, cabecera_zlib, decodificar_bloques, Carril, Inflador, Parada, COLA, RELLENO, RESERVA, VENTANA};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
@@ -161,21 +161,8 @@ impl Flujo<'_> {
             let parada = unsafe {
                 let base = t.sal.as_mut_ptr();
                 let (ent, lim) = (w.ent.as_ptr(), base.add(VENTANA + cap));
-                let mut c = Carril { z: &mut w.z, ent, n: util, out: base.add(VENTANA + t.n), lim };
-                // Bloque a bloque: el grueso por el camino rápido y lo que no es rutina por el normal.
-                let p = loop {
-                    // Si el bloque no se puede abrir, que el camino normal diga por qué: con otra meta se quedaría
-                    // parado en el sitio.
-                    let mut hasta = meta;
-                    if c.z.abrir_bloque(ent, util, reserva, meta) {
-                        decodificar_uno(&mut c);
-                        hasta = c.z.bit.min(meta);
-                    }
-                    let p = c.z.decodificar(ent, util, reserva, &mut c.out, lim, base, hasta);
-                    if p != Parada::Bloque || c.z.bit >= meta {
-                        break p;
-                    }
-                };
+                let mut c = Carril { z: &mut w.z, ent, n: util, base, out: base.add(VENTANA + t.n), lim };
+                let p = decodificar_bloques(&mut c, reserva, meta);
                 let o = c.out;
                 t.n = o.offset_from(base) as usize - VENTANA;
                 p
@@ -236,7 +223,7 @@ impl Flujo<'_> {
 pub fn descomprimir(f: &File, pos: u64, len: u64, cfg: Config, destino: &impl Destino) -> io::Result<Resumen> {
     let mut cab = [0u8; 2];
     leer_en(f, &mut cab, pos)?;
-    if cab[0] & 15 != 8 || u16::from_be_bytes(cab) % 31 != 0 || cab[1] & 32 != 0 {
+    if !cabecera_zlib(&cab) {
         return Err(corrupto());
     }
     let zona = cfg.zona.max(4096) as u64;
@@ -350,4 +337,28 @@ pub fn descomprimir(f: &File, pos: u64, len: u64, cfg: Config, destino: &impl De
         Some(x) => Err(x),
         None => Ok(Resumen { bytes: e.pos, zonas: fl.zonas, repetidas: e.repetidas }),
     }
+}
+
+/// Escribe el flujo en un búfer del tamaño exacto, desde todos los hilos a la vez.
+struct Memoria {
+    p: *mut u8,
+    n: u64,
+}
+unsafe impl Sync for Memoria {}
+impl Destino for Memoria {
+    fn recibir(&self, pos: u64, datos: &[u16], tabla: &Tabla) {
+        let k = (datos.len() as u64).min(self.n.saturating_sub(pos)) as usize;
+        for (i, &s) in datos[..k].iter().enumerate() {
+            // Cada trozo del flujo se entrega una sola vez: nadie más escribe aquí.
+            unsafe { *self.p.add(pos as usize + i) = tabla[s as usize] };
+        }
+    }
+}
+
+/// Descomprime en paralelo un flujo cuyo tamaño se conoce de antemano. Si da menos bytes, devuelve los que haya.
+pub fn descomprimir_en_memoria(f: &File, pos: u64, len: u64, cfg: Config, n: usize) -> io::Result<Vec<u8>> {
+    let mut v = vec![0u8; n];
+    let r = descomprimir(f, pos, len, cfg, &Memoria { p: v.as_mut_ptr(), n: n as u64 })?;
+    v.truncate(r.bytes.min(n as u64) as usize);
+    Ok(v)
 }

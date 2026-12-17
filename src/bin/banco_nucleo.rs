@@ -21,10 +21,10 @@ impl Zona {
         }
         Zona { ent, z: Box::new(Inflador::en(bit)), sal, n: 0, acabada: false }
     }
-    fn carril(&mut self) -> Carril<'_> {
+    fn carril(&mut self) -> Carril<'_, u16> {
         let fin = self.sal.len() - COLA;
         let p = self.sal.as_mut_ptr();
-        Carril { z: &mut self.z, ent: self.ent.as_ptr(), n: self.ent.len() - RELLENO - RESERVA, out: unsafe { p.add(VENTANA + self.n) }, lim: unsafe { p.add(fin) } }
+        Carril { z: &mut self.z, ent: self.ent.as_ptr(), n: self.ent.len() - RELLENO - RESERVA, base: p, out: unsafe { p.add(VENTANA + self.n) }, lim: unsafe { p.add(fin) } }
     }
     /// El camino normal, hasta la siguiente frontera de bloque.
     fn normal(&mut self, meta: u64) {

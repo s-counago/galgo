@@ -31,7 +31,7 @@ fn datos(clase: u32, n: usize) -> Vec<u8> {
             0 => v.push(azar(&mut s) as u8),                                   // incompresible: bloques almacenados
             1 => v.extend([0u8; 1000]),                                        // una sola racha
             2 => v.extend(format!("{}.{:04} ", azar(&mut s) % 14400, azar(&mut s) % 10000).bytes()),
-            3 => v.extend([((v.len() >> 12) as u8) + (azar(&mut s) & 3) as u8; 3]), // como el gigapíxel
+            3 => v.extend([((v.len() >> 12) as u8).wrapping_add((azar(&mut s) & 3) as u8); 3]), // como el gigapíxel
             _ => {
                 // mezcla de rachas, ruido y copias lejanas
                 let r = azar(&mut s);
