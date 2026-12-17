@@ -533,3 +533,38 @@ fn lo_corrupto_no_rompe_nada() {
         let _ = pintar(&d, 100, Ajustes { enorme: 0, zona: 4096, ..Ajustes::default() });
     }
 }
+
+/// Una máscara suave solo se pinta donde hace falta: tiene que dar lo mismo aunque la usen piezas muy separadas.
+#[test]
+fn mascara_compartida() {
+    let o = [
+        flujo("/Type/XObject/Subtype/Form/BBox[0 0 100 100]/Group<</S/Transparency/CS/DeviceGray>>/Resources<</Shading<</S 101 0 R>>>>", "/S sh"),
+        dic("/ShadingType 2/ColorSpace/DeviceGray/Coords[0 0 100 100]/Function<</FunctionType 2/Domain[0 1]/C0[0]/C1[1]/N 1>>"),
+        flujo("/Type/XObject/Subtype/Form/BBox[0 0 100 100]/Group<</S/Transparency/I true>>", "0 g 70 5 20 20 re f 40 40 15 15 re f"),
+    ];
+    let gs = "/ExtGState<</A<</SMask<</S/Luminosity/G 100 0 R>>>>>>/XObject<</G 102 0 R>>";
+    let cajas = [(5, 5, 20, 20), (60, 60, 30, 30), (5, 70, 20, 20), (70, 5, 20, 20), (40, 40, 15, 15)];
+    let i = ver("mascara_compartida", 400, "/A gs 0 g 5 5 20 20 re f 60 60 30 30 re f 5 70 20 20 re f /G Do", gs, &o);
+    let (media, max) = contra(&i, |x, y| {
+        let dentro = cajas.iter().any(|&(a, b, w, h)| x > a as f64 && x < (a + w) as f64 && y > b as f64 && y < (b + h) as f64);
+        Some([if dentro { 1.0 - (x + y) / 200.0 } else { 1.0 }; 3])
+    });
+    assert!(media < 0.003 && max < 0.01, "{media} {max}");
+}
+
+/// Un error dentro de una textura llega hasta arriba, por hondo que esté, y nadie se queda esperando.
+#[test]
+fn error_dentro_de_texturas() {
+    let relleno = "0 0 1 1 re f ".repeat(4000);
+    let forma = |dentro: &str, c: &str| flujo(&format!("/Type/XObject/Subtype/Form/BBox[0 0 100 100]/Group<</S/Transparency/I true>>/Resources<<{dentro}>>"), &format!("{relleno}{c}"));
+    let o = [
+        dic("/ShadingType 6/ColorSpace/DeviceGray"),
+        forma("/Shading<</S 100 0 R>>", "/S sh"),
+        forma("/XObject<</X 101 0 R/Y 103 0 R>>", "q .5 0 0 .5 0 0 cm /X Do Q q .5 0 0 .5 50 0 cm /Y Do Q"),
+        forma("", "0 g 10 10 50 50 re f"),
+        forma("/XObject<</X 102 0 R/Y 103 0 R>>", "q .5 0 0 .5 0 0 cm /X Do Q q .5 0 0 .5 50 0 cm /Y Do Q"),
+    ];
+    let c = (0..20).map(|i| format!("q .2 0 0 .2 {} {} cm /Z Do /W Do Q ", i % 5 * 20, i / 5 * 20)).collect::<String>();
+    let d = pdf_con("error_texturas", "0 0 100 100", "", &[&c], "/XObject<</Z 104 0 R/W 103 0 R>>", &o);
+    assert!(pintar(&d, 200, Ajustes::default()).is_err());
+}
