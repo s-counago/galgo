@@ -68,6 +68,8 @@ pub struct Taller {
 pub struct Documento {
     f: File,
     len: u64,
+    /// El fichero entero, si es pequeño: ahorra una lectura por objeto.
+    entero: Option<Vec<u8>>,
     secciones: Vec<Seccion>,
     pub trailer: Dic,
     objetos: Mutex<HashMap<u32, Obj>>,
@@ -76,6 +78,8 @@ pub struct Documento {
 }
 
 const CONTENEDORES: usize = 32;
+/// Hasta este tamaño un fichero se lee de una vez.
+const PEQUENO: u64 = 1 << 18;
 
 impl Documento {
     pub fn abrir(ruta: impl AsRef<Path>) -> Res<Documento> {
@@ -84,15 +88,22 @@ impl Documento {
         let mut d = Documento {
             f,
             len,
+            entero: None,
             secciones: Vec::new(),
             trailer: Dic::default(),
             objetos: Mutex::default(),
             contenedores: Mutex::default(),
             indice: Default::default(),
         };
+        if len <= PEQUENO {
+            let mut v = vec![0u8; len as usize];
+            if leer_en(&d.f, &mut v, 0)? == v.len() {
+                d.entero = Some(v);
+            }
+        }
         let cola = len.min(2048);
         let mut fin = vec![0u8; cola as usize];
-        leer_en(&d.f, &mut fin, len - cola)?;
+        d.leer(&mut fin, len - cola)?;
         let k = fin.windows(9).rposition(|w| w == b"startxref").ok_or(Error("no es un PDF: falta startxref".into()))?;
         let xref = Lexer::nuevo(&fin, k + 9, true).natural().map_err(|_| Error("startxref inválido".into()))?;
         d.leer_xref(xref)?;
@@ -104,6 +115,14 @@ impl Documento {
 
     pub fn fichero(&self) -> &File {
         &self.f
+    }
+    /// Como `leer_en`.
+    fn leer(&self, b: &mut [u8], pos: u64) -> Res<usize> {
+        let Some(v) = &self.entero else { return Ok(leer_en(&self.f, b, pos)?) };
+        let v = &v[(pos.min(v.len() as u64)) as usize..];
+        let n = v.len().min(b.len());
+        b[..n].copy_from_slice(&v[..n]);
+        Ok(n)
     }
 
     // ------------------------------------------------------------------------------------------ xref
@@ -177,7 +196,7 @@ impl Documento {
     }
     fn entrada_de_tabla(&self, pos: u64) -> Option<Entrada> {
         let mut b = [0u8; 20];
-        if leer_en(&self.f, &mut b, pos).ok()? < 18 || b[10] != b' ' || b[16] != b' ' {
+        if self.leer(&mut b, pos).ok()? < 18 || b[10] != b' ' || b[16] != b' ' {
             return None;
         }
         let v = b[..10].iter().try_fold(0u64, |v, c| c.is_ascii_digit().then(|| v * 10 + (c - b'0') as u64))?;
@@ -318,7 +337,7 @@ impl Documento {
             let quiero = (primero << (n as u32 * 2)).min((self.len - pos) as usize);
             let habia = b.len();
             b.resize(quiero, 0);
-            if leer_en(&self.f, &mut b[habia..], pos + habia as u64)? < quiero - habia {
+            if self.leer(&mut b[habia..], pos + habia as u64)? < quiero - habia {
                 return error("el fichero se ha acortado mientras se leía");
             }
             let completo = pos + quiero as u64 == self.len;
@@ -528,7 +547,7 @@ impl Documento {
             _ => {
                 let v = if filtros.is_empty() { &mut *sal } else { &mut t.ent };
                 v.resize(len as usize, 0);
-                if leer_en(&self.f, v, pos)? < len as usize {
+                if self.leer(v, pos)? < len as usize {
                     return error("flujo truncado");
                 }
             }

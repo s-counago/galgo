@@ -97,9 +97,16 @@ struct Grafo {
     cola: VecDeque<Tarea>,
     /// Tareas y texturas sin acabar.
     vivas: usize,
+    /// Hilos esperando a que haya algo en la cola.
+    parados: usize,
     error: Option<Error>,
 }
 impl Grafo {
+    /// A cuántos hilos parados les compensa despertar, contando con que el que pregunta sigue trabajando.
+    fn hacen_falta(&self) -> usize {
+        let cabe = |t: &Tarea| if let Tarea::Pintar(i) = t { self.nodos[*i].partes.len() - self.nodos[*i].siguiente } else { 1 };
+        self.cola.iter().map(cabe).sum::<usize>().saturating_sub(1).min(self.parados)
+    }
     /// El nodo de una textura que aún no está hecha.
     fn nodo(&mut self, t: &Arc<Textura>) -> Option<usize> {
         let quien = Arc::as_ptr(t) as usize;
@@ -138,7 +145,9 @@ pub fn preparar_juntas(pinturas: &[&Pintura], cx: &Contexto) -> Res<()> {
         let mut k = g.lock().unwrap();
         while k.vivas > 0 && k.error.is_none() {
             let Some(&tarea) = k.cola.front() else {
+                k.parados += 1;
                 k = aviso.wait(k).unwrap();
+                k.parados -= 1;
                 continue;
             };
             let r = match tarea {
@@ -211,8 +220,10 @@ pub fn preparar_juntas(pinturas: &[&Pintura], cx: &Contexto) -> Res<()> {
             if let Err(e) = r {
                 k.error.get_or_insert(e);
             }
-            if k.vivas == 0 || k.error.is_some() || !k.cola.is_empty() {
+            if k.vivas == 0 || k.error.is_some() {
                 aviso.notify_all();
+            } else {
+                (0..k.hacen_falta()).for_each(|_| aviso.notify_one());
             }
         }
     });
@@ -302,6 +313,9 @@ impl Lectura<'_> {
             let ini = punto.map(|[u, v]| [dentro(u, t.w), dentro(v, t.h)]);
             let (mw, mh) = (t.w - 1, t.h - 1);
             assert!(t.w.is_power_of_two() && t.h.is_power_of_two() && t.px.len() == t.w * t.h);
+            if m[1] == 0.0 && m[2] == 0.0 && sal.len() as f64 * m[0].abs() > t.w as f64 {
+                return self.recta([ini[0][0], ini[1][0]], paso[0], [ini[0][1], ini[2][1]], sal);
+            }
             // La máscara deja los índices dentro.
             unsafe { leer(t, ini, paso, sal, |i| i as usize & mw, |j| j as usize & mh) };
             return;
@@ -338,6 +352,35 @@ impl Lectura<'_> {
         hacer(antes, false);
         hacer(medio, true);
         hacer(despues, false);
+    }
+}
+impl Lectura<'_> {
+    /// Lo mismo que `leer` para una celda que se repite en la fila y no está girada: primero se juntan las filas de la
+    /// textura, una sola vez, y luego solo queda leer a lo ancho.
+    fn recta(&self, mut us: [i64; 2], paso: i64, vs: [i64; 2], sal: &mut [[f32; 4]]) {
+        let t = self.t;
+        let mut junta = vec![[0f32; 4]; t.w + 1];
+        for v in vs {
+            let b = (v >> 32) as usize;
+            let f = v as u32 as f32 * (1.0 / UNO as f32);
+            for (b, p) in [(b & (t.h - 1), 0.25 * (1.0 - f)), ((b + 1) & (t.h - 1), 0.25 * f)] {
+                for (s, c) in junta.iter_mut().zip(&t.px[b * t.w..(b + 1) * t.w]) {
+                    (0..4).for_each(|j| s[j] += c[j] * p);
+                }
+            }
+        }
+        junta[t.w] = junta[0];
+        for s in sal {
+            let mut c = [0f32; 4];
+            for u in &mut us {
+                let a = (*u >> 32) as usize & (t.w - 1);
+                let f = ((*u as u32) >> 1) as i32 as f32 * (1.0 / 2147483648.0);
+                *u = u.wrapping_add(paso);
+                let (p, q) = (&junta[a], &junta[a + 1]);
+                (0..4).for_each(|j| c[j] += p[j] + (q[j] - p[j]) * f);
+            }
+            *s = c;
+        }
     }
 }
 /// `en_x` y `en_y` tienen que dar índices de dentro para cada posición y la siguiente.

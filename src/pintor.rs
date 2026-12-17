@@ -882,6 +882,13 @@ impl Pintor {
     /// que dos contiguas no dejen una costura.
     fn trazo_tenue(&mut self, t: &Tramo, p: &Pieza, rec: Option<&Recorte>) {
         let e = t.estilos[p.estilo as usize];
+        // Lo primero, descartar lo que no llega a la franja. El radio es por exceso, con el pico de las esquinas.
+        let pico = if e.junta == 0 { e.inglete.max(1.5) } else { 1.5 };
+        let radio = (0.5 * e.ancho * e.l.iter().map(|v| v * v).sum::<f64>().sqrt()).max(0.5) * pico + 1.0;
+        let (y0, y1) = (self.f0 as f64 - radio, (self.f0 + self.h) as f64 + radio);
+        if t.segmentos[e.a as usize..e.b as usize].iter().all(|[a, b]| a[1].max(b[1]) < y0 || a[1].min(b[1]) > y1) {
+            return;
+        }
         let pluma = Pluma::nueva(&e);
         let color = [p.color[0], p.color[1], p.color[2], p.color[3] * e.tono];
         if pluma.minimo * 2.0 < 1.0 {
@@ -892,41 +899,78 @@ impl Pintor {
         let pre = [color[0] * color[3], color[1] * color[3], color[2] * color[3], color[3]];
         let lim = self.limites(rec);
         let mascara = rec.filter(|r| r.tiene_mascara());
+        let resto = 1.0 - pre[3];
+        let (filas0, filas1) = (lim[1] as usize, lim[3] as usize);
         for &[a, b] in &t.segmentos[e.a as usize..e.b as usize] {
             if a == b {
                 continue;
             }
-            let n = pluma.normal([(b[0] - a[0]) as f32, (b[1] - a[1]) as f32]);
-            let o = pluma.a_pantalla(n);
-            let y = |p: [f64; 2], s: f64| [p[0] + s * o[0] as f64, p[1] + s * o[1] as f64 - self.f0 as f64];
+            let d = [b[0] - a[0], b[1] - a[1]];
+            let o = pluma.a_pantalla(pluma.normal([d[0] as f32, d[1] as f32])).map(|v| v as f64);
+            let y = |p: [f64; 2], s: f64| [p[0] + s * o[0], p[1] + s * o[1] - self.f0 as f64];
             let q = [y(a, 1.0), y(b, 1.0), y(b, -1.0), y(a, -1.0)];
             let (arriba, abajo) = q.iter().fold((f64::MAX, f64::MIN), |m, p| (m.0.min(p[1]), m.1.max(p[1])));
-            let f0 = (arriba - 0.5).ceil().max(lim[1] as f64) as usize;
-            let f1 = (abajo - 0.5).ceil().min(lim[3] as f64).max(0.0) as usize;
-            for f in f0..f1 {
-                let yc = f as f64 + 0.5;
-                let (mut x0, mut x1) = (f64::MAX, f64::MIN);
-                for j in 0..4 {
-                    let (a, b) = (q[j], q[(j + 1) % 4]);
-                    if (a[1] <= yc) != (b[1] <= yc) {
-                        let x = a[0] + (yc - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
-                        (x0, x1) = (x0.min(x), x1.max(x));
-                    }
-                }
-                let i0 = (x0 - 0.5).ceil().max(lim[0] as f64) as usize;
-                let i1 = (x1 - 0.5).ceil().min(lim[2] as f64).max(0.0) as usize;
-                if i0 >= i1 {
+            let (f0, f1) = (techo(arriba - 0.5).max(filas0), techo(abajo - 0.5).min(filas1));
+            if f0 >= f1 {
+                continue;
+            }
+            // Es convexo: cada lado deja fuera lo que queda a su izquierda o a su derecha, según hacia dónde vaya.
+            let gira = o[0] * d[1] - o[1] * d[0] > 0.0;
+            let nada = |x: f64| ([x, 0.0], 0.0);
+            let (mut izq, mut der) = ([nada(lim[0] as f64); 2], [nada(lim[2] as f64 + 1.0); 2]);
+            let (mut i, mut j) = (0, 0);
+            for (p, v) in q.into_iter().zip([d, [-o[0], -o[1]], [-d[0], -d[1]], o]) {
+                if v[1] == 0.0 {
                     continue;
+                }
+                let lado = (p, v[0] / v[1]);
+                if (v[1] > 0.0) == gira {
+                    der[j & 1] = lado;
+                    j += 1;
+                } else {
+                    izq[i & 1] = lado;
+                    i += 1;
+                }
+            }
+            let en = |(p, m): ([f64; 2], f64), f: usize| p[0] + (f as f64 + 0.5 - p[1]) * m;
+            let mut pintar = |f: usize, i0: usize, i1: usize| {
+                if i0 >= i1 {
+                    return;
                 }
                 self.lz.marcar(f, i0, i1);
                 let fila = &mut self.lz.px[f * self.w + i0..f * self.w + i1];
                 match mascara {
-                    None => fila.iter_mut().for_each(|d| mezclar(d, &pre, 1.0)),
+                    None => fila.iter_mut().for_each(|d| (0..4).for_each(|i| d[i] = d[i] * resto + pre[i])),
                     Some(r) => fila.iter_mut().enumerate().for_each(|(i, d)| mezclar(d, &pre, r.tapa().en(i0 + i, f + self.f0))),
                 }
+            };
+            let (x0, x1) = (lim[0] as usize, lim[2] as usize);
+            let lados = [izq[0], izq[1], der[0], der[1]];
+            if lados.iter().any(|&l| en(l, f0).abs().max(en(l, f1).abs()) > 1e9) {
+                // Casi horizontal: se sale de lo que cabe en coma fija.
+                for f in f0..f1 {
+                    let (a, b) = (en(izq[0], f).max(en(izq[1], f)), en(der[0], f).min(en(der[1], f)));
+                    pintar(f, techo(a - 0.5).max(x0), techo(b - 0.5).min(x1));
+                }
+                continue;
+            }
+            // En coma fija, de fila en fila solo hay que sumar. El 0.5 y el redondeo hacia arriba ya van en el primer valor.
+            const UNO: f64 = 4294967296.0;
+            let mut x = lados.map(|l| ((en(l, f0) - 0.5) * UNO).round() as i64 + (UNO as i64 - 1));
+            let paso = lados.map(|l| (l.1 * UNO) as i64);
+            for f in f0..f1 {
+                let (a, b) = (x[0].max(x[1]) >> 32, x[2].min(x[3]) >> 32);
+                (0..4).for_each(|k| x[k] += paso[k]);
+                pintar(f, (a.max(0) as usize).max(x0), (b.max(0) as usize).min(x1));
             }
         }
     }
+}
+/// El entero que no es menor que `v`, o cero.
+#[inline(always)]
+fn techo(v: f64) -> usize {
+    let i = v as usize;
+    i + ((i as f64) < v) as usize
 }
 
 /// La pluma: la imagen de un círculo en la pantalla.

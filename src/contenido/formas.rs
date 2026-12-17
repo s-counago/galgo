@@ -421,8 +421,8 @@ impl<'a> Interprete<'a> {
     #[allow(clippy::too_many_arguments)]
     fn estampar(&mut self, f: &Arc<Forma>, mut e: Estado, m: &Matriz, b: [f64; 4], lados: (f64, f64), paso: Option<[f64; 2]>, sin_color: bool, tipo: Tipo, path: Option<(u32, u32)>) {
         (e.ctm, e.recorte, e.recorta, e.tm, e.tlm) = (IDENTIDAD, None, None, IDENTIDAD, IDENTIDAD);
-        // La misma finura en los dos ejes: al menos dos muestras por píxel y 32 en el lado corto, si el largo lo permite.
-        let finura = (32.0 / lados.0.min(lados.1)).max(2.0).min(1024.0 / lados.0.max(lados.1));
+        // La misma finura en los dos ejes: al menos dos muestras por píxel y 8 en el lado corto, si el largo lo permite.
+        let finura = (8.0 / lados.0.min(lados.1)).max(2.0).min(1024.0 / lados.0.max(lados.1));
         let lado = |s: f64| ((finura * s).clamp(1.0, 1024.0).ceil() as usize).next_power_of_two();
         let (w, h) = (lado(lados.0), lado(lados.1));
         // De la pantalla a la textura.

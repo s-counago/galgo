@@ -16,12 +16,14 @@ transparencia y texto en Helvetica. Si una página usa algo que no conoce, da un
     que anidarlo cuesta por niveles, no por copias.
   - `contenido/enorme.rs` y `contenido/costuras.rs`: trazos ampliados sin límite, y figuras que encajan sin dejar rendijas.
 - `src/pintor.rs`: rasterizador por área cubierta exacta, con tratamiento aparte para lo mucho más fino que un píxel.
+- `src/recorte.rs`: recortes, guardados por filas y solo con sus bordes.
 - `src/pintura.rs`: lo que pinta sin ser un color uniforme. Las imágenes enormes se reducen mientras se descomprimen.
 - `src/textura.rs`: formularios y celdas guardados ya dibujados, a varios tamaños.
 - `src/sombra.rs` y `src/malla.rs`: sombreados. Los triángulos se pintan según se descomprimen, en cualquier orden.
 - `src/funcion.rs` y `src/postscript.rs`: funciones. Los programas se convierten en un grafo sin pila, se les reconocen los bucles
   desenrollados y se ejecutan por columnas.
 - `src/dibujo.rs`: de página a imagen. Lo pequeño se pinta por franjas; lo enorme, por capas que se componen en orden.
+- `src/hilos.rs`: los hilos, que se arrancan una vez y se reparten las tareas.
 - `src/fuente.rs`: lector mínimo de TrueType.
 - `src/main.rs`: el adaptador de la arena.
 
@@ -52,6 +54,7 @@ El código es MIT. `fuentes/LiberationSans-Regular.ttf` sustituye a Helvetica y 
 - No dibuja mallas de parches (tipos 6 y 7), grupos de eliminación con más de un elemento, mezclas dentro de grupos sin aislar,
   plantillas pintadas con un patrón, `/Matte`, imágenes en línea ni texto como recorte.
 - Los patrones de celda pequeña y los grupos pequeños con mucho contenido se leen de una textura: sus bordes salen algo más suaves.
+- Una malla con muchos más triángulos que píxeles se lee en un punto por píxel: los pliegues salen sin suavizar.
 - Dentro de un mismo píxel, las áreas de un path que se solapan se suman: donde dos tramos casi paralelos comparten píxeles, el
   resultado puede quedar algo más oscuro de lo exacto.
 - El índice de páginas solo mira dentro de los object streams. Un árbol degenerado con los nodos sueltos va por el camino lento.
