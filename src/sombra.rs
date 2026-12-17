@@ -2,7 +2,7 @@
 use crate::contenido::{componentes, componer, invertir, Contexto, Matriz, IDENTIDAD};
 use crate::documento::{error, Documento, Error, Res};
 use crate::funcion::Funcion;
-use crate::hilos::paralelo;
+use crate::hilos::{nucleos, paralelo};
 use crate::malla::{Datos, Malla};
 use crate::objeto::Obj;
 use crate::pintura::a_rgb;
@@ -103,6 +103,37 @@ impl Sombra {
     fn es_cara(&self) -> bool {
         matches!(&self.clase, Clase::Funcion { f, .. } if f.es_cara())
     }
+    /// Colores de unas filas, de `w` píxeles, si es una función. `sal` va por filas.
+    fn filas(&self, inv: &Matriz, w: usize, filas: impl Iterator<Item = usize>, sal: &mut Vec<[f32; 4]>) {
+        sal.clear();
+        let Clase::Funcion { f, inv: otra } = &self.clase else { return };
+        let (m, d) = (componer(inv, otra), f.dominio());
+        let (mut xs, mut ys, mut quien) = (Vec::new(), Vec::new(), Vec::new());
+        for y in filas {
+            let y = y as f64 + 0.5;
+            for i in 0..w {
+                let x = i as f64 + 0.5;
+                let (x, y) = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+                if x >= d[0][0] && x <= d[0][1] && y >= d[1][0] && y <= d[1][1] {
+                    xs.push(x);
+                    ys.push(y);
+                    quien.push(sal.len());
+                }
+                sal.push([0.0; 4]);
+            }
+        }
+        if quien.is_empty() {
+            return;
+        }
+        let mut c = Vec::new();
+        f.evaluar(&[xs, ys], &mut c);
+        for (k, &i) in quien.iter().enumerate() {
+            let mut v = [0f32; 4];
+            v.iter_mut().zip(&c).for_each(|(v, c)| *v = c[k] as f32);
+            let r = a_rgb(&v[..c.len().min(4)]);
+            sal[i] = [r[0], r[1], r[2], 1.0];
+        }
+    }
     /// Colores de una fila de píxeles. Donde no llega, opacidad cero. `inv` lleva de la pantalla al sombreado.
     fn fila(&self, inv: &Matriz, x0: usize, y: usize, sal: &mut [[f32; 4]]) {
         let y = y as f64 + 0.5;
@@ -118,31 +149,10 @@ impl Sombra {
             [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f, 1.0]
         };
         match &self.clase {
-            Clase::Funcion { f, inv: otra } => {
-                let m = componer(inv, otra);
-                let d = f.dominio();
-                let (mut x, mut y) = (Vec::with_capacity(sal.len()), Vec::with_capacity(sal.len()));
-                for i in 0..sal.len() {
-                    let p = punto(&m, i);
-                    x.push(p.0);
-                    y.push(p.1);
-                }
-                let dentro = |x: f64, y: f64| x >= d[0][0] && x <= d[0][1] && y >= d[1][0] && y <= d[1][1];
-                // Solo se calcula de la primera a la última que está dentro.
-                let Some(a) = (0..x.len()).find(|&i| dentro(x[i], y[i])) else { return sal.fill([0.0; 4]) };
-                let b = (a..x.len()).rfind(|&i| dentro(x[i], y[i])).unwrap() + 1;
-                let mut c = Vec::new();
-                f.evaluar(&[x[a..b].to_vec(), y[a..b].to_vec()], &mut c);
-                for (i, s) in sal.iter_mut().enumerate() {
-                    if i < a || i >= b || !dentro(x[i], y[i]) {
-                        *s = [0.0; 4];
-                        continue;
-                    }
-                    let mut v = [0f32; 4];
-                    v.iter_mut().zip(&c).for_each(|(v, c)| *v = c[i - a] as f32);
-                    let r = a_rgb(&v[..c.len().min(4)]);
-                    *s = [r[0], r[1], r[2], 1.0];
-                }
+            Clase::Funcion { .. } => {
+                let mut v = Vec::new();
+                self.filas(&componer(&[1.0, 0.0, 0.0, 1.0, x0 as f64, 0.0], inv), sal.len(), [y as usize].into_iter(), &mut v);
+                sal.copy_from_slice(&v);
             }
             Clase::Axial { c, ext, tabla } => {
                 let (dx, dy) = (c[2] - c[0], c[3] - c[1]);
@@ -210,20 +220,18 @@ impl Degradado {
         }
         if self.sombra.es_cara() {
             self.lista.get_or_init(|| {
-                // Lo que cuesta una fila cambia mucho de una a otra: mejor de pocas en pocas.
-                const FILAS: usize = 4;
+                // Lo que cuesta una fila cambia mucho de una a otra: cada tarea lleva unas cuantas salteadas. Y todas a la
+                // vez, para que los puntos largos de unas se calculen junto a los de otras.
+                const FILAS: usize = 32;
                 let mut px = vec![[0u8; 4]; cx.w * cx.h];
-                let partes: Vec<_> = px.chunks_mut(cx.w * FILAS).map(Mutex::new).collect();
-                paralelo(
-                    partes.len(),
-                    || vec![[0f32; 4]; cx.w],
-                    |fila, i| {
-                        for (j, s) in partes[i].lock().unwrap().chunks_mut(cx.w).enumerate() {
-                            self.sombra.fila(&self.inv, 0, i * FILAS + j, fila);
-                            s.iter_mut().zip(&*fila).for_each(|(s, f)| *s = f.map(|v| (v * 255.0 + 0.5) as u8));
-                        }
-                    },
-                );
+                let partes: Vec<_> = px.chunks_mut(cx.w).map(Mutex::new).collect();
+                let n = (nucleos() * 2).max(cx.h.div_ceil(FILAS));
+                paralelo(n, Vec::new, |v, i| {
+                    self.sombra.filas(&self.inv, cx.w, (i..cx.h).step_by(n), v);
+                    for (y, f) in (i..cx.h).step_by(n).zip(v.chunks(cx.w)) {
+                        partes[y].lock().unwrap().iter_mut().zip(f).for_each(|(s, f)| *s = f.map(|v| (v * 255.0 + 0.5) as u8));
+                    }
+                });
                 drop(partes);
                 px
             });

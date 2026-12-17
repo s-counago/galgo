@@ -94,33 +94,45 @@ impl Estampa {
         let (kx, ky) = (t.w as f64 / self.textura.w as f64, t.h as f64 / self.textura.h as f64);
         let (ux, uy, vx, vy) = (m[0] * kx, m[2] * kx, m[1] * ky, m[3] * ky);
         let (u0, v0) = (m[4] * kx - 0.5, m[5] * ky - 0.5);
-        let lecturas = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].map(|(dx, dy)| (ux * dx + uy * dy, vx * dx + vy * dy));
+        // Todo en coma fija, con 32 bits de fracción: la parte entera sale de un desplazamiento.
+        const UNO: f64 = 4294967296.0;
         let repite = self.textura.paso.is_some();
-        for (i, s) in sal.iter_mut().enumerate() {
-            let (x, y) = ((x0 + i) as f64, y as f64);
-            let (u, v) = (ux * x + uy * y + u0, vx * x + vy * y + v0);
-            let mut c = [0f32; 4];
-            for (du, dv) in lecturas {
-                let (u, v) = (u + du, v + dv);
-                let (a, b) = (u.floor(), v.floor());
-                let (fu, fv) = ((u - a) as f32, (v - b) as f32);
-                let (a, b) = (a as i64, b as i64);
-                let (a0, a1, b0, b1) = if repite {
-                    let en = |i: i64, n: usize| (i & (n as i64 - 1)) as usize;
-                    (en(a, t.w), en(a + 1, t.w), en(b, t.h), en(b + 1, t.h))
-                } else {
-                    let en = |i: i64, n: usize| i.clamp(0, n as i64 - 1) as usize;
-                    (en(a, t.w), en(a + 1, t.w), en(b, t.h), en(b + 1, t.h))
-                };
-                let (p, q) = (&t.px[b0 * t.w..][..t.w], &t.px[b1 * t.w..][..t.w]);
-                let (p0, p1, q0, q1) = (p[a0], p[a1], q[a0], q[a1]);
-                let k = [(1.0 - fu) * (1.0 - fv), fu * (1.0 - fv), (1.0 - fu) * fv, fu * fv];
-                for j in 0..4 {
-                    c[j] += p0[j] * k[0] + p1[j] * k[1] + q0[j] * k[2] + q1[j] * k[3];
-                }
-            }
-            let inv = if c[3] > 0.0 { 1.0 / c[3] } else { 0.0 };
-            *s = [c[0] * inv, c[1] * inv, c[2] * inv, c[3] * 0.25];
+        let fija = |v: f64, n: usize| {
+            // Repetida, solo cuenta la posición dentro de una copia.
+            let v = if repite { v.rem_euclid(n as f64) } else { v.clamp(-1e9, 1e9) };
+            (v * UNO) as i64
+        };
+        let (x, y) = (x0 as f64, y as f64);
+        let ini = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)]
+            .map(|(dx, dy)| [fija(ux * (x + dx) + uy * (y + dy) + u0, t.w), fija(vx * (x + dx) + vy * (y + dy) + v0, t.h)]);
+        let paso = [(ux * UNO) as i64, (vx * UNO) as i64];
+        if repite {
+            let (mw, mh) = (t.w - 1, t.h - 1);
+            leer(t, ini, paso, sal, |i| i as usize & mw, |j| j as usize & mh);
+        } else {
+            let (mw, mh) = (t.w as i64 - 1, t.h as i64 - 1);
+            leer(t, ini, paso, sal, |i| i.clamp(0, mw) as usize, |j| j.clamp(0, mh) as usize);
         }
+    }
+}
+#[inline(always)]
+fn leer(t: &Nivel, mut p: [[i64; 2]; 4], paso: [i64; 2], sal: &mut [[f32; 4]], en_x: impl Fn(i64) -> usize, en_y: impl Fn(i64) -> usize) {
+    for s in sal {
+        let mut c = [0f32; 4];
+        for q in &mut p {
+            let [u, v] = *q;
+            *q = [u.wrapping_add(paso[0]), v.wrapping_add(paso[1])];
+            let (a, b) = (u >> 32, v >> 32);
+            const K: f32 = 1.0 / 2147483648.0;
+            let (fu, fv) = (((u as u32) >> 1) as i32 as f32 * K, ((v as u32) >> 1) as i32 as f32 * K);
+            let (a0, a1, b0, b1) = (en_x(a), en_x(a + 1), en_y(b) * t.w, en_y(b + 1) * t.w);
+            let (p0, p1, q0, q1) = (&t.px[b0 + a0], &t.px[b0 + a1], &t.px[b1 + a0], &t.px[b1 + a1]);
+            for j in 0..4 {
+                let (x, y) = (p0[j] + (p1[j] - p0[j]) * fu, q0[j] + (q1[j] - q0[j]) * fu);
+                c[j] += x + (y - x) * fv;
+            }
+        }
+        let inv = if c[3] > 0.0 { 1.0 / c[3] } else { 0.0 };
+        *s = [c[0] * inv, c[1] * inv, c[2] * inv, c[3] * 0.25];
     }
 }

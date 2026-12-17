@@ -446,6 +446,34 @@ struct Ins {
     a: u16,
     b: u16,
     c: u16,
+    e: u16,
+    /// Si es una cadena de dos o tres cuentas, lo que se le hace al resultado con `c` y luego con `e`.
+    cadena: Option<[u8; 3]>,
+}
+/// Una cuenta de una cadena: `x` es lo que se lleva e `y` el operando. Con 0, nada.
+#[inline(always)]
+fn eslabon<const O: u8>(x: f64, y: f64) -> f64 {
+    match O {
+        1 => x + y,
+        2 => x - y,
+        3 => y - x,
+        4 => x * y,
+        5 => (x < y) as u8 as f64,
+        6 => (y < x) as u8 as f64,
+        _ => x,
+    }
+}
+/// El código de `op` como eslabón, si se puede. `detras` si lo que se lleva es el segundo operando.
+fn codigo_de(op: Op, detras: bool) -> u8 {
+    match (op, detras) {
+        (Add, _) => 1,
+        (Sub, false) => 2,
+        (Sub, true) => 3,
+        (Mul, _) => 4,
+        (Menor, false) => 5,
+        (Menor, true) => 6,
+        _ => 0,
+    }
 }
 /// Instrucciones sobre registros. Los primeros son la pila de entrada.
 struct Codigo {
@@ -459,10 +487,47 @@ struct Codigo {
 fn generar(g: &Grafo, entradas: usize, sal: &[Id], propias: bool) -> Res<Codigo> {
     let nodos = g.alcance(sal);
     let en = |i: Id| nodos.binary_search(&i).unwrap();
-    let mut ultimo: Vec<usize> = (0..nodos.len()).collect();
+    // Lo que solo usa otro nodo se calcula dentro de él, sin pasar por la memoria: cadenas de hasta tres cuentas.
+    let mut usos = vec![0u32; nodos.len()];
+    for &i in &nodos {
+        let n = g.v[i as usize];
+        [n.a, n.b, n.c][..operandos(n.op)].iter().for_each(|&x| usos[en(x)] += 1);
+    }
+    sal.iter().for_each(|&i| usos[en(i)] += 2);
+    let mut largo = vec![1u8; nodos.len()];
+    let mut previo: Vec<Option<(usize, bool)>> = vec![None; nodos.len()];
+    let mut dentro = vec![false; nodos.len()];
     for (k, &i) in nodos.iter().enumerate() {
         let n = g.v[i as usize];
-        [n.a, n.b, n.c][..operandos(n.op)].iter().for_each(|&x| ultimo[en(x)] = k);
+        if codigo_de(n.op, false) == 0 {
+            continue;
+        }
+        let vale = |x: usize| usos[x] == 1 && largo[x] < 3 && matches!(g.v[nodos[x] as usize].op, Add | Sub | Mul);
+        let mejor = [(en(n.a), false), (en(n.b), true)].into_iter().filter(|c| vale(c.0)).max_by_key(|c| largo[c.0]);
+        if let Some((x, _)) = mejor {
+            (previo[k], dentro[x], largo[k]) = (mejor, true, largo[x] + 1);
+        }
+    }
+    // De cada nodo, los operandos que necesita en registros: los de la primera cuenta, y uno más por cada una de las otras.
+    let ajenos = |k: usize| -> (Vec<Id>, [u8; 3], Op) {
+        let (mut k, mut ops, mut cod) = (k, Vec::new(), Vec::new());
+        while let Some((x, detras)) = previo[k] {
+            let n = g.v[nodos[k] as usize];
+            ops.push(if detras { n.a } else { n.b });
+            cod.push(codigo_de(n.op, detras));
+            k = x;
+        }
+        let n = g.v[nodos[k] as usize];
+        let mut todos = [n.a, n.b, n.c][..operandos(n.op)].to_vec();
+        todos.extend(ops.iter().rev());
+        cod.push(codigo_de(n.op, false));
+        cod.reverse();
+        cod.resize(3, 0);
+        (todos, [cod[0], cod[1], cod[2]], n.op)
+    };
+    let mut ultimo: Vec<usize> = (0..nodos.len()).collect();
+    for k in (0..nodos.len()).filter(|&k| !dentro[k]) {
+        ajenos(k).0.iter().for_each(|&x| ultimo[en(x)] = k);
     }
     sal.iter().for_each(|&i| ultimo[en(i)] = usize::MAX);
     let mut c = Codigo { ins: Vec::new(), fijos: Vec::new(), registros: entradas, sal: Vec::new() };
@@ -470,6 +535,9 @@ fn generar(g: &Grafo, entradas: usize, sal: &[Id], propias: bool) -> Res<Codigo>
     let mut libres: Vec<u16> = Vec::new();
     for (k, &i) in nodos.iter().enumerate() {
         let n = g.v[i as usize];
+        if dentro[k] {
+            continue;
+        }
         if n.op == Ent {
             reg[k] = n.a as u16;
             continue;
@@ -487,10 +555,10 @@ fn generar(g: &Grafo, entradas: usize, sal: &[Id], propias: bool) -> Res<Codigo>
             c.fijos.push((r, v));
             continue;
         }
-        let ops = &[n.a, n.b, n.c][..operandos(n.op)];
+        let (ops, cadena, op) = ajenos(k);
         let o = |j: usize| ops.get(j).map_or(0, |&x| reg[en(x)]);
-        c.ins.push(Ins { op: n.op, d: r, a: o(0), b: o(1), c: o(2) });
-        let mut unicos = ops.to_vec();
+        c.ins.push(Ins { op, d: r, a: o(0), b: o(1), c: o(2), e: o(3), cadena: previo[k].map(|_| cadena) });
+        let mut unicos = ops.clone();
         unicos.sort_unstable();
         unicos.dedup();
         for x in unicos {
@@ -502,7 +570,7 @@ fn generar(g: &Grafo, entradas: usize, sal: &[Id], propias: bool) -> Res<Codigo>
     for (j, &i) in sal.iter().enumerate() {
         let r = reg[en(i)];
         if propias && (operandos(g.v[i as usize].op) == 0 || sal[..j].contains(&i)) {
-            c.ins.push(Ins { op: Copia, d: c.registros as u16, a: r, b: 0, c: 0 });
+            c.ins.push(Ins { op: Copia, d: c.registros as u16, a: r, b: 0, c: 0, e: 0, cadena: None });
             c.sal.push(c.registros as u16);
             c.registros += 1;
         } else {
@@ -516,6 +584,47 @@ fn generar(g: &Grafo, entradas: usize, sal: &[Id], propias: bool) -> Res<Codigo>
 }
 
 type Fila = [f64; CARRILES];
+/// Una cadena entera. Los tres números de `k` pasan a ser parámetros, uno por función.
+fn primero(k: [u8; 3], r: &mut [Fila], q: [usize; 5], n: usize) {
+    match k[0] {
+        1 => segundo::<1>(k, r, q, n),
+        2 => segundo::<2>(k, r, q, n),
+        _ => segundo::<4>(k, r, q, n),
+    }
+}
+#[inline(always)]
+fn segundo<const A: u8>(k: [u8; 3], r: &mut [Fila], q: [usize; 5], n: usize) {
+    match k[1] {
+        1 => tercero::<A, 1>(k, r, q, n),
+        2 => tercero::<A, 2>(k, r, q, n),
+        3 => tercero::<A, 3>(k, r, q, n),
+        4 => tercero::<A, 4>(k, r, q, n),
+        5 => tercero::<A, 5>(k, r, q, n),
+        _ => tercero::<A, 6>(k, r, q, n),
+    }
+}
+#[inline(always)]
+fn tercero<const A: u8, const B: u8>(k: [u8; 3], r: &mut [Fila], q: [usize; 5], n: usize) {
+    match k[2] {
+        0 => cadena::<A, B, 0>(r, q, n),
+        1 => cadena::<A, B, 1>(r, q, n),
+        2 => cadena::<A, B, 2>(r, q, n),
+        3 => cadena::<A, B, 3>(r, q, n),
+        4 => cadena::<A, B, 4>(r, q, n),
+        5 => cadena::<A, B, 5>(r, q, n),
+        _ => cadena::<A, B, 6>(r, q, n),
+    }
+}
+#[inline(always)]
+fn cadena<const A: u8, const B: u8, const C: u8>(r: &mut [Fila], [d, a, b, c, e]: [usize; 5], n: usize) {
+    let p = r.as_mut_ptr();
+    assert!([d, a, b, c, e].iter().all(|&x| x < r.len()) && ![a, b, c, e].contains(&d) && n <= CARRILES);
+    // Filas dentro de la memoria, y la que se escribe no es ninguna de las que se leen.
+    let (d, a, b, c, e) = unsafe { (&mut *p.add(d), &*p.add(a), &*p.add(b), &*p.add(c), &*p.add(e)) };
+    for i in 0..n {
+        d[i] = eslabon::<C>(eslabon::<B>(eslabon::<A>(a[i], b[i]), c[i]), e[i]);
+    }
+}
 impl Codigo {
     fn memoria(&self) -> Vec<Fila> {
         let mut r = vec![[0.0; CARRILES]; self.registros];
@@ -526,6 +635,12 @@ impl Codigo {
     fn correr(&self, r: &mut [Fila], fila: &[u16], n: usize) {
         let n = n.next_multiple_of(8).min(CARRILES);
         for i in &self.ins {
+            if let Some(k) = i.cadena {
+                let [d, a, b, c, e] = [i.d, i.a, i.b, i.c, i.e].map(|x| fila[x as usize] as usize);
+                // Sin tercera cuenta, `e` no se mira.
+                primero(k, r, [d, a, b, c, if k[2] > 0 { e } else { c }], n);
+                continue;
+            }
             let [d, a, b, c] = [i.d, i.a, i.b, i.c].map(|x| fila[x as usize] as usize);
             assert!(d != a && d != b && d != c || operandos(i.op) < 3);
             #[inline(always)]
@@ -668,7 +783,8 @@ impl Bucle {
             reloj += 1;
             if self.condicion {
                 let c = fila[*self.codigo.sal.last().unwrap() as usize] as usize;
-                if r[c][..activos].iter().fold(1.0, |a: f64, &b| a * b) == 0.0 {
+                // Valen 0 o 1. Con los bits, y no con un producto, se miran varios a la vez.
+                if r[c][..activos].iter().fold(u64::MAX, |a, b| a & b.to_bits()) == 0 {
                     let cond = r[c];
                     // De atrás adelante: el que ocupa un hueco ya está mirado.
                     for l in (0..activos).rev().filter(|&l| cond[l] == 0.0) {
@@ -714,7 +830,9 @@ impl Bucle {
                         for k in 0..self.cambian.len() {
                             viejo[k][l] = r[fila[self.cambian[k] as usize] as usize][l];
                         }
-                        (cuando[l], espera[l]) = (reloj, (2 * espera[l]).max(MIRAR));
+                        // La espera crece con lo que ya lleva: así el ciclo aparece poco después de empezar, por largo que sea.
+                        let lleva = self.vueltas - (fin[l] - reloj);
+                        (cuando[l], espera[l]) = (reloj, (lleva / 4).max(MIRAR));
                     }
                 }
                 if primero <= reloj {

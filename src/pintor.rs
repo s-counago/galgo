@@ -122,6 +122,18 @@ impl Lienzo {
             }
         }
     }
+    /// Pasa el lienzo entero a bytes RGB y lo deja limpio.
+    pub fn acabar(&mut self, sal: &mut [u8]) {
+        for (f, sal) in sal.chunks_exact_mut(3 * self.w).enumerate() {
+            sal.fill(255);
+            let [a, b] = std::mem::replace(&mut self.suc[f], LIMPIA).map(|v| v as usize);
+            if a < b {
+                let fila = &mut self.px[f * self.w + a..f * self.w + b];
+                Self::a_rgb(fila, &mut sal[3 * a..3 * b]);
+                fila.fill([0.0; 4]);
+            }
+        }
+    }
     /// A bytes RGB sobre papel blanco.
     pub fn a_rgb(px: &[[f32; 4]], sal: &mut [u8]) {
         for (p, s) in px.iter().zip(sal.chunks_exact_mut(3)) {
@@ -247,6 +259,19 @@ impl Pintor {
             vuelta: Vec::new(),
             limpios: Vec::new(),
             mascara: None,
+        }
+    }
+
+    /// Lo lleva a otra franja, de tantas filas como la primera o menos. El lienzo tiene que estar limpio.
+    pub fn mover(&mut self, f0: usize, f1: usize) {
+        if let Some((_, mut l)) = self.mascara.take() {
+            l.limpiar();
+            self.limpios.push(l);
+        }
+        (self.f0, self.h) = (f0, f1 - f0);
+        for l in self.limpios.iter_mut().chain([&mut self.lz]) {
+            l.f0 = f0;
+            l.suc.resize(f1 - f0, LIMPIA);
         }
     }
 

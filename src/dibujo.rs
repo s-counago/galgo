@@ -128,7 +128,7 @@ pub fn dibujar_con(doc: &Documento, p: &Pagina, lado: usize, aj: Ajustes) -> Res
         }
         let a = o.acabado.into_inner().unwrap();
         debug_assert!(a.aparcadas.is_empty());
-        por_franjas(&mut rgb, w, h, nucleos(), |f0, sal| Lienzo::a_rgb(&a.p.lz.px[f0 * w..][..sal.len() / 3], sal));
+        por_franjas(&mut rgb, w, h, nucleos(), |_| (), |_, f0, sal| Lienzo::a_rgb(&a.p.lz.px[f0 * w..][..sal.len() / 3], sal));
     } else {
         let t = o.trabajos.into_inner().unwrap();
         // Las pinturas pequeñas se preparan a la vez; cada grande, con todos los hilos.
@@ -150,22 +150,22 @@ pub fn dibujar_con(doc: &Documento, p: &Pagina, lado: usize, aj: Ajustes) -> Res
         // Con muy poco que pintar, arrancar los hilos cuesta más.
         let peso: usize = t.iter().map(|t| t.peso()).sum();
         let n = if peso < 64 && w * h < 1 << 16 { 1 } else { nucleos() * 3 };
-        por_franjas(&mut rgb, w, h, n, |f0, sal| {
-            let mut pintor = Pintor::nuevo(w, f0, f0 + sal.len() / (3 * w));
+        por_franjas(&mut rgb, w, h, n, |filas| Pintor::nuevo(w, 0, filas), |pintor, f0, sal| {
+            pintor.mover(f0, f0 + sal.len() / (3 * w));
             for t in &t {
-                t.en_franja(&mut pintor);
+                t.en_franja(pintor);
             }
-            Lienzo::a_rgb(&pintor.lz.px, sal);
+            pintor.lz.acabar(sal);
         });
     }
     Ok(Imagen { w, h, rgb })
 }
 
-/// Reparte las filas de una imagen en unas `n` franjas.
-fn por_franjas(rgb: &mut [u8], w: usize, h: usize, n: usize, f: impl Fn(usize, &mut [u8]) + Sync) {
+/// Reparte las filas de una imagen en unas `n` franjas. Cada hilo tiene su estado, hecho para la franja más alta.
+fn por_franjas<E>(rgb: &mut [u8], w: usize, h: usize, n: usize, nuevo: impl Fn(usize) -> E + Sync, f: impl Fn(&mut E, usize, &mut [u8]) + Sync) {
     let filas = h.div_ceil(n.max(1));
     let franjas: Vec<Mutex<&mut [u8]>> = rgb.chunks_mut(filas * w * 3).map(Mutex::new).collect();
-    paralelo(franjas.len(), || (), |_, i| f(i * filas, &mut franjas[i].lock().unwrap()));
+    paralelo(franjas.len(), || nuevo(filas), |e, i| f(e, i * filas, &mut franjas[i].lock().unwrap()));
 }
 
 /// Un trozo del contenido, ya interpretado si se ha podido.
