@@ -37,3 +37,8 @@ jobs:
           key: mupdf-1.28.7-${{ runner.arch }}
       - run: sysctl machdep.cpu.brand_string hw.ncpu hw.memsize
       - run: PATH="$PWD/v/bin:$PATH" sh banco/arena.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: imagenes
+          path: target/duelo/png
+          retention-days: 7

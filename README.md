@@ -2,9 +2,8 @@
 
 Lector de PDF con motor propio, en Rust y sin dependencias, para [PDF arena](https://github.com/devruso-php-caca/pdf-arena).
 
-**Estado:** abre PDFs, encuentra cualquier página y dibuja paths, trazos, guiones, recortes, imágenes y texto en
-Helvetica. Todavía no dibuja sombreados, patrones ni transparencias; si una página los usa, da un error en vez de una
-imagen incompleta.
+**Estado:** dibuja los nueve PDFs de la arena: paths, trazos, guiones, recortes, imágenes, sombreados, mallas, patrones,
+transparencia y texto en Helvetica. Si una página usa algo que no conoce, da un error en vez de una imagen incompleta.
 
 - `src/inflar.rs`: núcleo Deflate, con marcadores para la ventana desconocida, y buscador de bloques.
 - `src/flujo.rs`: un solo flujo repartido entre todos los hilos, sin barreras ni lotes.
@@ -13,8 +12,15 @@ imagen incompleta.
 - `src/arbol.rs`: árbol de páginas, con un índice paralelo para los árboles degenerados.
 - `src/contenido.rs`: intérprete del contenido. Cada hilo interpreta su trozo suponiendo el estado gráfico con el que empieza, y
   al coserlos se comprueba.
+  - `contenido/formas.rs`: formularios, grupos, máscaras suaves y patrones. Lo que se repite se dibuja una vez y se reutiliza, así
+    que anidarlo cuesta por niveles, no por copias.
+  - `contenido/enorme.rs` y `contenido/costuras.rs`: trazos ampliados sin límite, y figuras que encajan sin dejar rendijas.
 - `src/pintor.rs`: rasterizador por área cubierta exacta, con tratamiento aparte para lo mucho más fino que un píxel.
 - `src/pintura.rs`: lo que pinta sin ser un color uniforme. Las imágenes enormes se reducen mientras se descomprimen.
+- `src/textura.rs`: formularios y celdas guardados ya dibujados, a varios tamaños.
+- `src/sombra.rs` y `src/malla.rs`: sombreados. Los triángulos se pintan según se descomprimen, en cualquier orden.
+- `src/funcion.rs` y `src/postscript.rs`: funciones. Los programas se convierten en un grafo sin pila, se les reconocen los bucles
+  desenrollados y se ejecutan por columnas.
 - `src/dibujo.rs`: de página a imagen. Lo pequeño se pinta por franjas; lo enorme, por capas que se componen en orden.
 - `src/fuente.rs`: lector mínimo de TrueType.
 - `src/main.rs`: el adaptador de la arena.
@@ -30,6 +36,7 @@ En macOS, `banco/duelo.sh` compara el descompresor con el de Quijote, y `banco/a
 descarga y compila MuPDF para Quijote; Galgo no lo usa.
 
 `tests/dibujo.rs` compara el pintor con un cálculo a fuerza bruta, y lo que sale dibujando a trozos con lo que sale de una vez.
+`tests/formas.rs` hace lo mismo con los sombreados y los patrones, y compara la transparencia con las fórmulas de la especificación.
 
 ## Licencias
 
@@ -42,6 +49,9 @@ El código es MIT. `fuentes/LiberationSans-Regular.ttf` sustituye a Helvetica y 
 - No se comprueba el Adler-32 de los flujos zlib.
 - Un trozo muy comprimido hace crecer su búfer sin límite.
 - De las fuentes, solo Helvetica sin incrustar y con WinAnsiEncoding.
+- No dibuja mallas de parches (tipos 6 y 7), grupos de eliminación con más de un elemento, mezclas dentro de grupos sin aislar,
+  plantillas pintadas con un patrón, `/Matte`, imágenes en línea ni texto como recorte.
+- Los patrones de celda pequeña y los grupos pequeños con mucho contenido se leen de una textura: sus bordes salen algo más suaves.
 - Dentro de un mismo píxel, las áreas de un path que se solapan se suman: donde dos tramos casi paralelos comparten píxeles, el
   resultado puede quedar algo más oscuro de lo exacto.
 - El índice de páginas solo mira dentro de los object streams. Un árbol degenerado con los nodos sueltos va por el camino lento.

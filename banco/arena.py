@@ -2,8 +2,10 @@
 import json
 import os
 import statistics
+import struct
 import subprocess
 import sys
+import zlib
 
 import numpy as np
 
@@ -19,8 +21,17 @@ def ppm(ruta):
     return np.frombuffer(b[-w * h * 3:], np.uint8).reshape(h, w, 3).astype(float)
 
 
-def medir(lector, pdf, prefijo):
-    sal = subprocess.run(['/usr/bin/time', '-l', LECTORES[lector], pdf, '1000', prefijo, '1'], capture_output=True, text=True)
+def png(a, ruta):
+    def trozo(t, d):
+        return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
+    h, w, _ = a.shape
+    filas = b''.join(b'\0' + f.tobytes() for f in a.astype(np.uint8))
+    with open(ruta, 'wb') as s:
+        s.write(b'\x89PNG\r\n\x1a\n' + trozo(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) + trozo(b'IDAT', zlib.compress(filas)) + trozo(b'IEND', b''))
+
+
+def medir(lector, pdf, prefijo, pagina):
+    sal = subprocess.run(['/usr/bin/time', '-l', LECTORES[lector], pdf, '1000', prefijo, pagina], capture_output=True, text=True)
     pasos = [json.loads(x) for x in sal.stdout.splitlines() if x.startswith('{')]
     pag = next((p for p in pasos if p.get('paso') == 'pagina'), {'error': sal.stderr[-300:]})
     if 'error' in pag:
@@ -31,13 +42,15 @@ def medir(lector, pdf, prefijo):
 
 
 for m in monstruos:
+    m, _, n = m.partition(':')
+    n = n or '1'
     pdf = f'{t}/out/singularidad_{m}.pdf'
-    print(f'{m}: {os.path.getsize(pdf) / 1e6:.1f} MB')
+    print(f'{m} p. {n}: {os.path.getsize(pdf) / 1e6:.1f} MB')
     datos = {x: [] for x in LECTORES}
     for _ in range(VECES):
         open(pdf, 'rb').read()  # en caché, para los dos igual
         for x in LECTORES:
-            r, error = medir(x, pdf, f'{t}/{x}_{m}')
+            r, error = medir(x, pdf, f'{t}/{x}_{m}', n)
             if error:
                 print(f'  {x}: {error}')
                 break
@@ -48,5 +61,8 @@ for m in monstruos:
             print(f'  {x:8} abrir {statistics.median(v[0] for v in d) * 1e3:7.2f} ms  página {statistics.median(p) * 1e3:8.1f} ms '
                   f'({p[0] * 1e3:.1f} a {p[-1] * 1e3:.1f})  memoria {max(v[2] for v in d):.0f} MB')
     if all(datos.values()):
-        a, b = (ppm(f'{t}/{x}_{m}_p1.ppm') for x in LECTORES)
-        print(f'  color medio {a.mean((0, 1)).round(2)} y {b.mean((0, 1)).round(2)}, diferencia media {abs(a - b).mean():.3f}')
+        a, b = (ppm(f'{t}/{x}_{m}_p{n}.ppm') for x in LECTORES)
+        os.makedirs(f'{t}/png', exist_ok=True)
+        png(a, f'{t}/png/{m}_{n}_galgo.png')
+        png(b, f'{t}/png/{m}_{n}_quijote.png')
+        print(f'  color medio {a.mean((0, 1)).round(2)} y {b.mean((0, 1)).round(2)}, diferencia media {abs(a - b).mean():.3f}', flush=True)
