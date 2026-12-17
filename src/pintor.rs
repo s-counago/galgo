@@ -41,46 +41,11 @@ impl Lienzo {
         let s = &mut self.suc[f];
         *s = [s[0].min(x0 as u32), s[1].max(x1 as u32)];
     }
-    /// Copia lo tocado y deja el lienzo limpio.
-    pub fn extraer(&mut self) -> Capa {
-        let mut c = Capa { filas: Vec::new(), px: Vec::new() };
-        for f in 0..self.suc.len() {
-            let [a, b] = std::mem::replace(&mut self.suc[f], LIMPIA);
-            if a < b {
-                let fila = &mut self.px[f * self.w + a as usize..f * self.w + b as usize];
-                c.filas.push([f as u32, a, b]);
-                c.px.extend_from_slice(fila);
-                fila.fill([0.0; 4]);
-            }
-        }
-        c
-    }
     /// Todos los píxeles, y deja el lienzo limpio.
     pub fn sacar(&mut self) -> Vec<[f32; 4]> {
         let px = self.px[..self.w * self.suc.len()].to_vec();
         self.limpiar();
         px
-    }
-    /// Pone `c` encima.
-    pub fn componer(&mut self, c: &Capa) {
-        let mut i = 0;
-        for &[f, a, b] in &c.filas {
-            let n = (b - a) as usize;
-            let p = f as usize * self.w + a as usize;
-            encima(&mut self.px[p..p + n], &c.px[i..i + n]);
-            i += n;
-        }
-    }
-    /// Pone encima lo tocado en `o`, que queda limpio.
-    pub fn absorber(&mut self, o: &mut Lienzo) {
-        for f in 0..o.suc.len() {
-            let [a, b] = std::mem::replace(&mut o.suc[f], LIMPIA);
-            if a < b {
-                let r = f * self.w + a as usize..f * self.w + b as usize;
-                encima(&mut self.px[r.clone()], &o.px[r.clone()]);
-                o.px[r].fill([0.0; 4]);
-            }
-        }
     }
     /// Funde lo tocado en `o`, que queda limpio, con lo que hay. Todo con la opacidad `alfa`, y la de la máscara y la del
     /// recorte, si los hay.
@@ -198,12 +163,6 @@ pub fn preparar_todo(t: &Tramo, cx: &Contexto) -> Res<()> {
     v.iter().try_for_each(|p| p.preparar(cx))
 }
 
-/// Las zonas tocadas de un lienzo: [fila, desde, hasta] y sus píxeles seguidos.
-pub struct Capa {
-    filas: Vec<[u32; 3]>,
-    px: Vec<[f32; 4]>,
-}
-
 /// Plano de sumas, con dos columnas y una fila de más para no comprobar los bordes.
 struct Plano {
     v: Vec<f32>,
@@ -244,6 +203,22 @@ impl Plano {
         }
         self.marcar(c[0], c[1], c[2], c[3]);
         o.caja = VACIA;
+    }
+    /// Copia las filas `f0..f0 + h` de otro. Este está a cero, y tiene memoria para `filas`.
+    fn copiar(&mut self, o: &Plano, paso: usize, f0: usize, h: usize, filas: usize) {
+        let [x0, y0, x1, y1] = o.caja;
+        let (y0, y1) = (y0.max(f0), y1.min(f0 + h));
+        if o.vacio() || y0 >= y1 {
+            return;
+        }
+        if self.v.is_empty() {
+            self.v = vec![0.0; paso * (filas + 1)];
+        }
+        for f in y0..y1 {
+            let r = |f: usize| f * paso + x0..f * paso + x1 + 2;
+            self.v[r(f - f0)].copy_from_slice(&o.v[r(f)]);
+        }
+        self.caja = [x0, y0 - f0, x1, y1 - f0];
     }
 }
 
@@ -290,6 +265,18 @@ impl Pintor {
         }
     }
 
+    /// Uno que solo acumula, o que pinta en lienzos prestados de tantas filas como mucho.
+    pub fn sin_lienzo(w: usize, filas: usize) -> Pintor {
+        Pintor { h: filas, filas, ..Pintor::nuevo(w, 0, 0) }
+    }
+    /// Pinta en otro lienzo.
+    pub fn sobre(&mut self, lz: &mut Lienzo, f: impl FnOnce(&mut Pintor)) {
+        self.mover(lz.f0, lz.f0 + lz.suc.len());
+        std::mem::swap(&mut self.lz, lz);
+        f(self);
+        std::mem::swap(&mut self.lz, lz);
+    }
+
     /// Lo lleva a otra franja, de tantas filas como la primera o menos. El lienzo tiene que estar limpio.
     pub fn mover(&mut self, f0: usize, f1: usize) {
         if let Some((_, mut l)) = self.mascara.take() {
@@ -307,38 +294,50 @@ impl Pintor {
     pub fn pintar(&mut self, t: &Tramo, piezas: Range<usize>) {
         let mut i = piezas.start;
         while i < piezas.end {
-            let p = &t.piezas[i];
-            let dentro = i + 1..if p.tipo == Tipo::Grupo { p.b as usize } else { i + 1 };
-            i = dentro.end;
-            let rec = p.recorte.checked_sub(1).map(|i| &*t.recortes[i as usize]);
-            if rec.is_some_and(|r| r.caja[0] >= r.caja[2] || r.caja[1].max(self.f0 as i32) >= r.caja[3].min((self.f0 + self.h) as i32)) {
-                continue;
-            }
-            if p.efecto == 0 && p.tipo != Tipo::Grupo {
-                self.pieza(t, p, rec);
-                continue;
-            }
-            let tenue = p.tipo == Tipo::Trazo && p.pintura == 0 && t.estilos[p.estilo as usize].tono < 1.0;
-            if !tenue && !matches!(p.tipo, Tipo::Grupo | Tipo::Nada | Tipo::Cajas) {
-                self.acumular(t, p.a, p.b, p.tipo, t.estilos.get(p.estilo as usize));
-                let mut ac = std::mem::take(&mut self.ac);
-                self.revelar_pieza(&mut ac, t, p);
-                self.ac = ac;
-                continue;
-            }
-            // Se pinta aparte, y se funde de una vez.
-            let mut otro = self.limpio();
-            std::mem::swap(&mut self.lz, &mut otro);
-            if p.tipo == Tipo::Grupo {
-                self.pintar(t, dentro);
-                std::mem::swap(&mut self.lz, &mut otro);
-                self.fundir(otro, t, p, p.color[3], rec);
-            } else {
-                self.pieza(t, p, rec);
-                std::mem::swap(&mut self.lz, &mut otro);
-                self.fundir(otro, t, p, 1.0, None);
-            }
+            i = self.pintar_una(t, i);
         }
+    }
+    /// Pinta unas cuantas, con lo que lleven dentro.
+    pub fn pintar_estas(&mut self, t: &Tramo, piezas: &[u32]) {
+        for &i in piezas {
+            self.pintar_una(t, i as usize);
+        }
+    }
+    /// Pinta una pieza y devuelve la siguiente.
+    #[inline(always)]
+    fn pintar_una(&mut self, t: &Tramo, i: usize) -> usize {
+        let p = &t.piezas[i];
+        let dentro = i + 1..if p.tipo == Tipo::Grupo { p.b as usize } else { i + 1 };
+        let sig = dentro.end;
+        let rec = p.recorte.checked_sub(1).map(|i| &*t.recortes[i as usize]);
+        if rec.is_some_and(|r| r.caja[0] >= r.caja[2] || r.caja[1].max(self.f0 as i32) >= r.caja[3].min((self.f0 + self.h) as i32)) {
+            return sig;
+        }
+        if p.efecto == 0 && p.tipo != Tipo::Grupo {
+            self.pieza(t, p, rec);
+            return sig;
+        }
+        let tenue = p.tipo == Tipo::Trazo && p.pintura == 0 && t.estilos[p.estilo as usize].tono < 1.0;
+        if !tenue && !matches!(p.tipo, Tipo::Grupo | Tipo::Nada | Tipo::Cajas) {
+            self.acumular(t, p.a, p.b, p.tipo, t.estilos.get(p.estilo as usize));
+            let mut ac = std::mem::take(&mut self.ac);
+            self.revelar_pieza(&mut ac, t, p);
+            self.ac = ac;
+            return sig;
+        }
+        // Se pinta aparte, y se funde de una vez.
+        let mut otro = self.limpio();
+        std::mem::swap(&mut self.lz, &mut otro);
+        if p.tipo == Tipo::Grupo {
+            self.pintar(t, dentro);
+            std::mem::swap(&mut self.lz, &mut otro);
+            self.fundir(otro, t, p, p.color[3], rec);
+        } else {
+            self.pieza(t, p, rec);
+            std::mem::swap(&mut self.lz, &mut otro);
+            self.fundir(otro, t, p, 1.0, None);
+        }
+        sig
     }
     fn limpio(&mut self) -> Lienzo {
         self.limpios.pop().unwrap_or_else(|| {
@@ -386,6 +385,16 @@ impl Pintor {
         self.poner_mascara(e, [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
         let m = e.and_then(|e| e.mascara.as_ref()).and(self.mascara.as_ref()).map(|(m, l)| (&**m, l));
         revelar(&mut self.lz, ac, &Tinta::de(t, p), p.tipo == Tipo::RellenoPar, rec, e.map(|e| (e.modo, m)));
+    }
+
+    /// Lo mismo con lo acumulado a tamaño de página, que no se toca.
+    pub fn revelar_de(&mut self, de: &Acumulado, t: &Tramo, p: &Pieza) {
+        let mut ac = std::mem::take(&mut self.ac);
+        let paso = self.w + 2;
+        ac.vueltas.copiar(&de.vueltas, paso, self.f0, self.h, self.filas);
+        ac.fino.copiar(&de.fino, paso, self.f0, self.h, self.filas);
+        self.revelar_pieza(&mut ac, t, p);
+        self.ac = ac;
     }
 
     /// Pinta una pieza que no es un grupo, sin mirar su efecto.
@@ -882,9 +891,8 @@ impl Pintor {
     /// que dos contiguas no dejen una costura.
     fn trazo_tenue(&mut self, t: &Tramo, p: &Pieza, rec: Option<&Recorte>) {
         let e = t.estilos[p.estilo as usize];
-        // Lo primero, descartar lo que no llega a la franja. El radio es por exceso, con el pico de las esquinas.
-        let pico = if e.junta == 0 { e.inglete.max(1.5) } else { 1.5 };
-        let radio = (0.5 * e.ancho * e.l.iter().map(|v| v * v).sum::<f64>().sqrt()).max(0.5) * pico + 1.0;
+        // Lo primero, descartar lo que no llega a la franja.
+        let radio = e.alcance();
         let (y0, y1) = (self.f0 as f64 - radio, (self.f0 + self.h) as f64 + radio);
         if t.segmentos[e.a as usize..e.b as usize].iter().all(|[a, b]| a[1].max(b[1]) < y0 || a[1].min(b[1]) > y1) {
             return;

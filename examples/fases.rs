@@ -37,7 +37,7 @@ fn main() {
         if r.abierto < r.tramo.subs.len() as u32 { pintor.acumular(&r.tramo, r.abierto, r.tramo.subs.len() as u32, Tipo::Relleno, None) }
         tp += t.elapsed().as_secs_f64();
         let t = Instant::now();
-        pintor.lz.extraer();
+        pintor.lz.sacar();
         tr += t.elapsed().as_secs_f64();
         e = r.fin;
         tramo = r.tramo;

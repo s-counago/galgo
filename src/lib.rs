@@ -4,6 +4,7 @@ pub mod contenido;
 pub mod dibujo;
 pub mod documento;
 pub mod flujo;
+pub mod franjas;
 pub mod fuente;
 pub mod funcion;
 pub mod hilos;

@@ -1,24 +1,24 @@
 //! De una página a una imagen.
 //!
 //! Un contenido pequeño se interpreta de una vez y se pinta por franjas. Uno enorme no llega a estar nunca entero en
-//! memoria: el hilo que descomprime un trozo lo interpreta, y el que queda libre lo pinta en una capa propia. Componer
-//! capas es asociativo, así que solo hace falta orden para coser el estado gráfico y para juntar las capas, que es barato.
+//! memoria: el hilo que descomprime un trozo lo interpreta, se cose el estado gráfico con el de los trozos de antes, y los
+//! hilos que quedan libres van pintando lo que ya está cosido (véase `franjas`).
 use crate::arbol::Pagina;
-use crate::contenido::{es_vacio, punto_seguro, sub, Comun, Contexto, Estado, Interprete, Matriz, Pieza, Previo, Resultado, Tramo, CERRADO, MARGEN};
+use crate::contenido::{es_vacio, punto_seguro, sub, Comun, Contexto, Estado, Interprete, Matriz, Previo, Resultado, Tramo, CERRADO, MARGEN};
 use crate::documento::{error, Documento, Error, Res};
 use crate::flujo::{a_bytes, descomprimir, Config, Destino, Tabla};
+use crate::franjas::{Franjas, Trabajo};
 use crate::hilos::{nucleos, paralelo};
 use crate::objeto::{Flujo, Obj};
-use crate::pintor::{preparar_todo, Acumulado, Capa, Lienzo, Pintor};
+use crate::pintor::Pintor;
 use crate::pintura::Pintura;
 use crate::textura::preparar_juntas;
-use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::{Arc, Mutex};
 
-/// Subtrazados que pinta un hilo de una vez cuando se reparte un path.
-const LOTE: u32 = 2048;
+/// En cuántas franjas se parte la página de un contenido enorme.
+const FRANJAS: usize = 64;
 
 pub struct Imagen {
     pub w: usize,
@@ -44,7 +44,7 @@ pub struct Ajustes {
 }
 impl Default for Ajustes {
     fn default() -> Self {
-        Ajustes { enorme: 1 << 20, zona: 256 * 1024, imagen: 48 << 20 }
+        Ajustes { enorme: 1 << 20, zona: 128 * 1024, imagen: 48 << 20 }
     }
 }
 
@@ -80,26 +80,18 @@ pub fn dibujar_con(doc: &Documento, p: &Pagina, lado: usize, aj: Ajustes) -> Res
             pila: Vec::new(),
             abierto: Vec::new(),
             poli: Vec::new(),
-            orden: 0,
         }),
-        trabajos: Mutex::default(),
-        pendientes: AtomicUsize::new(0),
-        acabado: Mutex::new(Acabado { orden: 0, aparcadas: BTreeMap::new(), p: Pintor::nuevo(w, 0, 0) }),
-        pintores: Mutex::default(),
+        franjas: Franjas::nuevas(w, h, FRANJAS.min(h.div_ceil(8))),
         bufers: Mutex::default(),
-        tramos: Mutex::default(),
         roto: AtomicBool::new(false),
         error: Mutex::default(),
     };
-    let mut por_capas = false;
+    let mut por_partes = false;
     for f in doc.contenidos(p)? {
         let Obj::Flujo(f) = &f else { continue };
         o.costura.lock().unwrap().pos = 0;
         if o.es_enorme(f, aj.enorme)? {
-            if !por_capas {
-                por_capas = true;
-                o.acabado.lock().unwrap().p = Pintor::nuevo(w, 0, h);
-            }
+            por_partes = true;
             let (pos, len) = doc.situar(f)?;
             let c = Config::default();
             // En un flujo mediano, zonas más pequeñas para que cada hilo tenga varias.
@@ -122,16 +114,11 @@ pub fn dibujar_con(doc: &Documento, p: &Pagina, lado: usize, aj: Ajustes) -> Res
         o.exacto(&mut k)?;
     }
     let mut rgb = vec![0u8; w * h * 3];
-    if por_capas {
-        paralelo(nucleos(), || (), |_, _| while o.pintar() {});
-        if let Some(e) = o.error.into_inner().unwrap() {
-            return Err(e);
-        }
-        let a = o.acabado.into_inner().unwrap();
-        debug_assert!(a.aparcadas.is_empty());
-        por_franjas(&mut rgb, w, h, nucleos(), |_| (), |_, f0, sal| Lienzo::a_rgb(&a.p.lz.px[f0 * w..][..sal.len() / 3], sal));
+    if por_partes {
+        o.franjas.vaciar(&o.cx)?;
+        o.franjas.acabar(&mut rgb);
     } else {
-        let t = o.trabajos.into_inner().unwrap();
+        let t = o.franjas.sacar();
         // Las pinturas pequeñas se preparan a la vez; cada grande, con todos los hilos.
         let mut todas: Vec<&Pintura> = Vec::new();
         t.iter().for_each(|t| t.tramo().todas(&mut todas));
@@ -184,80 +171,13 @@ struct Costura {
     abierto: Vec<(Arc<Tramo>, Range<u32>)>,
     /// El mismo path con toda su precisión, si lleva guiones.
     poli: Vec<(bool, f64, f64)>,
-    orden: u64,
-}
-
-enum Trabajo {
-    Piezas { orden: u64, tramo: Arc<Tramo>, piezas: Range<usize> },
-    Path(Arc<Reparto>),
-}
-/// Un path que viene en varios trozos: cada hilo acumula una parte y al final se revela todo junto.
-struct Reparto {
-    orden: u64,
-    lotes: Vec<(Arc<Tramo>, Range<u32>)>,
-    /// El tramo del operador que lo pinta, de donde salen el estilo y el recorte.
-    tramo: Arc<Tramo>,
-    pieza: Pieza,
-    siguiente: AtomicUsize,
-    faltan: AtomicUsize,
-    suma: Mutex<Acumulado>,
-}
-impl Reparto {
-    fn acumular(&self, i: usize, p: &mut Pintor) {
-        let (t, r) = &self.lotes[i];
-        p.acumular(t, r.start, r.end, self.pieza.tipo, self.tramo.estilos.get(self.pieza.estilo as usize));
-    }
-}
-impl Trabajo {
-    fn peso(&self) -> usize {
-        match self {
-            Trabajo::Piezas { piezas, tramo, .. } => piezas.len() + tramo.subs.len(),
-            Trabajo::Path(_) => 1 << 20,
-        }
-    }
-    fn tramo(&self) -> &Tramo {
-        match self {
-            Trabajo::Piezas { tramo, .. } => tramo,
-            Trabajo::Path(r) => &r.tramo,
-        }
-    }
-    fn en_franja(&self, p: &mut Pintor) {
-        match self {
-            Trabajo::Piezas { tramo, piezas, .. } => p.pintar(tramo, piezas.clone()),
-            Trabajo::Path(r) => {
-                (0..r.lotes.len()).for_each(|i| r.acumular(i, p));
-                let mut a = Acumulado::default();
-                p.volcar(&mut a);
-                p.revelar_pieza(&mut a, &r.tramo, &r.pieza);
-            }
-        }
-    }
-}
-
-struct Acabado {
-    orden: u64,
-    aparcadas: BTreeMap<u64, Listo>,
-    /// Su lienzo es el de la página.
-    p: Pintor,
-}
-enum Listo {
-    Capa(Capa),
-    Path(Arc<Reparto>),
-    /// Se mezcla con lo que tiene debajo: no puede ir en una capa.
-    Piezas(Arc<Tramo>, Range<usize>),
 }
 
 struct Obra<'a> {
     cx: Contexto<'a>,
     costura: Mutex<Costura>,
-    trabajos: Mutex<VecDeque<Trabajo>>,
-    /// Los que hay en `trabajos`, para mirarlo sin cerrojo.
-    pendientes: AtomicUsize,
-    acabado: Mutex<Acabado>,
-    pintores: Mutex<Vec<Pintor>>,
+    franjas: Franjas,
     bufers: Mutex<Vec<Vec<u8>>>,
-    /// Listas de dibujo ya pintadas, para no estar siempre pidiendo y soltando memoria.
-    tramos: Mutex<Vec<Tramo>>,
     roto: AtomicBool,
     error: Mutex<Option<Error>>,
 }
@@ -277,19 +197,27 @@ impl Destino for Obra<'_> {
         let seguro = punto_seguro(&b, n);
         let res = seguro.and_then(|s| {
             let e = self.costura.lock().unwrap().estado.clone();
-            Interprete::especular(&self.cx, e, self.tramo_libre(), &b[s..], n - s)
+            Interprete::especular(&self.cx, e, self.franjas.tramo_libre(), &b[s..], n - s)
+        });
+        let res = res.map(|mut r| {
+            if r.abierto == 0 {
+                // Es un trozo de un path muy largo, que hay que guardar hasta que acabe.
+                r.tramo.ajustar();
+            }
+            r
         });
         let r = self.coser(Trozo { pos, b, n, seguro, res });
-        if let Err(e) = r {
-            self.error.lock().unwrap().get_or_insert(e);
-            self.roto.store(true, Relaxed);
-        }
+        r.unwrap_or_else(|e| self.fallar(e));
     }
     fn pendiente(&self) -> bool {
-        self.pendientes.load(Acquire) > 0
+        self.franjas.pendiente()
+    }
+    fn lleno(&self) -> bool {
+        self.franjas.lleno()
     }
     fn trabajar(&self) {
-        self.pintar();
+        // Aunque falle se sigue sin ello: la página ya va a dar error.
+        self.franjas.trabajar(&self.cx).map_or_else(|e| self.fallar(e), |_| ());
     }
 }
 
@@ -298,14 +226,9 @@ impl Obra<'_> {
         Ok(self.cx.doc.es_flate_simple(f)? && self.cx.doc.situar(f)?.1 >= enorme)
     }
 
-    fn tramo_libre(&self) -> Tramo {
-        self.tramos.lock().unwrap().pop().unwrap_or_default()
-    }
-    fn reciclar(&self, t: Arc<Tramo>) {
-        if let Ok(mut t) = Arc::try_unwrap(t) {
-            t.vaciar();
-            self.tramos.lock().unwrap().push(t);
-        }
+    fn fallar(&self, e: Error) {
+        self.error.lock().unwrap().get_or_insert(e);
+        self.roto.store(true, Relaxed);
     }
 
     // ------------------------------------------------------------------------------------ costura
@@ -399,143 +322,27 @@ impl Obra<'_> {
         let t = Arc::new(r.tramo);
         let (n, total) = (t.subs.len() as u32, t.piezas.len());
         match r.primero.filter(|_| !k.abierto.is_empty()) {
-            None => self.encargar(k, &t, 0..total),
+            None => self.encargar(&t, 0..total),
             Some(p) => {
                 // Este operador acaba el path que venía de antes.
-                self.encargar(k, &t, 0..p.piezas.start);
+                self.encargar(&t, 0..p.piezas.start);
                 if !p.subs.is_empty() {
                     k.abierto.push((t.clone(), p.subs));
                 }
                 let partes = std::mem::take(&mut k.abierto);
                 if !p.piezas.is_empty() {
-                    let lotes: Vec<_> = partes
-                        .iter()
-                        .flat_map(|(t, r)| r.clone().step_by(LOTE as usize).map(move |a| (t.clone(), a..(a + LOTE).min(r.end))))
-                        .collect();
-                    let r = Reparto {
-                        orden: k.orden,
-                        faltan: AtomicUsize::new(lotes.len()),
-                        lotes,
-                        pieza: t.piezas[p.piezas.start],
-                        tramo: t.clone(),
-                        siguiente: AtomicUsize::new(0),
-                        suma: Mutex::default(),
-                    };
-                    k.orden += 1;
-                    self.encolar(Trabajo::Path(Arc::new(r)));
+                    self.franjas.encolar(Trabajo::path(t.clone(), t.piezas[p.piezas.start], partes));
                 }
-                self.encargar(k, &t, p.piezas.end..total);
+                self.encargar(&t, p.piezas.end..total);
             }
         }
         if r.abierto < n {
             k.abierto.push((t, r.abierto..n));
         }
     }
-    fn encargar(&self, k: &mut Costura, tramo: &Arc<Tramo>, piezas: Range<usize>) {
+    fn encargar(&self, tramo: &Arc<Tramo>, piezas: Range<usize>) {
         if !piezas.is_empty() {
-            self.encolar(Trabajo::Piezas { orden: k.orden, tramo: tramo.clone(), piezas });
-            k.orden += 1;
-        }
-    }
-
-    // ------------------------------------------------------------------------------------ pintura
-
-    fn encolar(&self, t: Trabajo) {
-        let mut q = self.trabajos.lock().unwrap();
-        q.push_back(t);
-        self.pendientes.store(q.len(), Release);
-    }
-    /// Hace un trabajo de la cola, o lo que quede de un path repartido. Falso si no hay ninguno.
-    fn pintar(&self) -> bool {
-        let t = {
-            let mut q = self.trabajos.lock().unwrap();
-            let t = match q.front() {
-                None => return false,
-                Some(Trabajo::Path(r)) => Trabajo::Path(r.clone()), // se queda hasta que se acaben los lotes
-                Some(_) => q.pop_front().unwrap(),
-            };
-            self.pendientes.store(q.len(), Release);
-            t
-        };
-        if let Err(e) = preparar_todo(t.tramo(), &self.cx) {
-            // Se sigue sin ello: la página ya va a dar error.
-            self.error.lock().unwrap().get_or_insert(e);
-            self.roto.store(true, Relaxed);
-        }
-        if let Trabajo::Piezas { orden, tramo, piezas } = &t {
-            if tramo.mezcla() {
-                let mut a = self.acabado.lock().unwrap();
-                a.aparcadas.insert(*orden, Listo::Piezas(tramo.clone(), piezas.clone()));
-                a.avanzar();
-                return true;
-            }
-        }
-        let mut p = self.pintores.lock().unwrap().pop().unwrap_or_else(|| Pintor::nuevo(self.cx.w, 0, self.cx.h));
-        match t {
-            Trabajo::Piezas { orden, tramo, piezas } => {
-                p.pintar(&tramo, piezas);
-                self.entregar_capa(orden, &mut p.lz);
-                self.reciclar(tramo);
-            }
-            Trabajo::Path(r) => self.repartir(&r, &mut p),
-        }
-        self.pintores.lock().unwrap().push(p);
-        true
-    }
-    fn repartir(&self, r: &Arc<Reparto>, p: &mut Pintor) {
-        let mut hechos = 0;
-        loop {
-            let i = r.siguiente.fetch_add(1, Relaxed);
-            if i >= r.lotes.len() {
-                break;
-            }
-            r.acumular(i, p);
-            hechos += 1;
-        }
-        {
-            let mut q = self.trabajos.lock().unwrap();
-            if matches!(q.front(), Some(Trabajo::Path(x)) if Arc::ptr_eq(x, r)) {
-                q.pop_front();
-                self.pendientes.store(q.len(), Release);
-            }
-        }
-        if hechos > 0 {
-            p.volcar(&mut r.suma.lock().unwrap());
-            if r.faltan.fetch_sub(hechos, AcqRel) == hechos {
-                let mut a = self.acabado.lock().unwrap();
-                a.aparcadas.insert(r.orden, Listo::Path(r.clone()));
-                a.avanzar();
-            }
-        }
-    }
-    fn entregar_capa(&self, orden: u64, lz: &mut Lienzo) {
-        {
-            let mut a = self.acabado.lock().unwrap();
-            if a.orden == orden {
-                a.p.lz.absorber(lz);
-                a.orden += 1;
-                a.avanzar();
-                return;
-            }
-        }
-        let c = lz.extraer();
-        let mut a = self.acabado.lock().unwrap();
-        a.aparcadas.insert(orden, Listo::Capa(c));
-        a.avanzar();
-    }
-}
-
-impl Acabado {
-    fn avanzar(&mut self) {
-        while let Some(l) = self.aparcadas.remove(&self.orden) {
-            self.orden += 1;
-            match l {
-                Listo::Capa(c) => self.p.lz.componer(&c),
-                Listo::Path(r) => {
-                    self.p.revelar_pieza(&mut std::mem::take(&mut r.suma.lock().unwrap()), &r.tramo, &r.pieza);
-                }
-                Listo::Piezas(t, r) => self.p.pintar(&t, r),
-            }
+            self.franjas.encolar(Trabajo::piezas(tramo.clone(), piezas));
         }
     }
 }

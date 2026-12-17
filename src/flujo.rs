@@ -49,6 +49,10 @@ pub trait Destino: Sync {
     fn pendiente(&self) -> bool {
         false
     }
+    /// Si hay tanto a medias que no conviene descomprimir más por ahora. Tiene que haber algo en marcha que lo alivie.
+    fn lleno(&self) -> bool {
+        false
+    }
     /// Hace una parte de lo pendiente, si queda algo.
     fn trabajar(&self) {}
 }
@@ -64,7 +68,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         let hilos = std::thread::available_parallelism().map_or(1, |n| n.get());
-        Config { hilos, zona: 512 * 1024, espera: hilos / 2 + 1 }
+        Config { hilos, zona: 512 * 1024, espera: 1 }
     }
 }
 
@@ -201,7 +205,7 @@ impl Flujo<'_> {
             };
             match parada {
                 Parada::Lleno => {
-                    let nuevo = VENTANA + cap * 2 + COLA;
+                    let nuevo = VENTANA + cap + cap / 2 + COLA;
                     t.sal.resize(nuevo, 0);
                 }
                 Parada::Entrada if !completo => {
@@ -297,7 +301,18 @@ pub fn descomprimir(f: &File, pos: u64, len: u64, cfg: Config, destino: &impl De
         Entregar(Cosido),
         Trabajar,
     }
+    /// Si un hilo entra en pánico, los demás no pueden quedarse esperándolo.
+    struct Guardia<'a>(&'a Mutex<Estado>, &'a Condvar);
+    impl Drop for Guardia<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).error.get_or_insert_with(corrupto);
+                self.1.notify_all();
+            }
+        }
+    }
     let trabajar = || {
+        let _guardia = Guardia(&estado, &aviso);
         let mut w = Trabajador { ent: Vec::new(), z: Box::default(), tabla: vec![0u8; 65536].try_into().unwrap() };
         for i in 0..256 {
             w.tabla[i] = i as u8;
@@ -322,7 +337,7 @@ pub fn descomprimir(f: &File, pos: u64, len: u64, cfg: Config, destino: &impl De
                         return;
                     }
                 } else if e.proxima < fl.zonas {
-                    if let Some(b) = e.libres.pop() {
+                    if let Some(b) = if destino.lleno() { None } else { e.libres.pop() } {
                         e.proxima += 1;
                         break Tarea::Decodificar(e.proxima - 1, b);
                     }
@@ -373,6 +388,8 @@ pub fn descomprimir(f: &File, pos: u64, len: u64, cfg: Config, destino: &impl De
                     destino.trabajar();
                     e = estado.lock().unwrap();
                     e.en_curso -= 1;
+                    // Puede haber más que hacer, o haber sitio para más.
+                    aviso.notify_all();
                 }
             }
         }

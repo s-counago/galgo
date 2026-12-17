@@ -279,6 +279,13 @@ pub struct Estilo {
     pub b: u32,
     her: bool,
 }
+impl Estilo {
+    /// Cuánto se puede separar la tinta de la línea, por exceso y con el pico de las esquinas.
+    pub fn alcance(&self) -> f64 {
+        let pico = if self.junta == 0 { self.inglete.max(1.5) } else { 1.5 };
+        (0.5 * self.ancho * self.l.iter().map(|v| v * v).sum::<f64>().sqrt()).max(0.5) * pico + 1.0
+    }
+}
 
 /// Una caja con la opacidad media de lo que hay dentro.
 #[derive(Clone, Copy, Debug)]
@@ -313,9 +320,16 @@ impl Tramo {
         sal.extend(self.pinturas.iter().map(|p| &**p));
         self.efectos.iter().filter_map(|e| e.mascara.as_ref()).for_each(|m| m.tramo.todas(sal));
     }
-    /// Si algo se mezcla con lo que tiene debajo, y por tanto no se puede pintar en una capa aparte.
+    /// Si algo se mezcla con lo que tiene debajo, y por tanto no se puede pintar aparte.
     pub fn mezcla(&self) -> bool {
         self.efectos.iter().any(|e| e.modo != Modo::Normal)
+    }
+    /// Suelta la memoria que le sobra.
+    pub fn ajustar(&mut self) {
+        self.pts.shrink_to_fit();
+        self.subs.shrink_to_fit();
+        self.cajas.shrink_to_fit();
+        self.piezas.shrink_to_fit();
     }
     /// Lo deja como nuevo, pero con su memoria.
     pub fn vaciar(&mut self) {

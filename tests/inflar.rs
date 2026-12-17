@@ -129,3 +129,32 @@ fn entrada_por_entregas() {
         assert!(sal[VENTANA..o].iter().zip(&d).all(|(&a, &b)| a == b as u16) && o == VENTANA + d.len());
     }
 }
+
+/// Si quien recibe entra en pánico, los demás hilos no se quedan esperando.
+#[test]
+fn un_panico_no_cuelga() {
+    struct Malo(u64, std::sync::atomic::AtomicBool);
+    impl Destino for Malo {
+        fn recibir(&self, pos: u64, d: &[u16], _: &Tabla) {
+            if self.0 == 0 && pos + d.len() as u64 > 1_000_000 {
+                panic!("a propósito");
+            }
+            self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn pendiente(&self) -> bool {
+            self.0 == 1 && self.1.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn trabajar(&self) {
+            panic!("a propósito");
+        }
+    }
+    let z = miniz_oxide::deflate::compress_to_vec_zlib(&datos(2, 3_000_000), 6);
+    let f = fichero("panico", &z);
+    for (cual, hilos) in [(0, 1), (0, 4), (1, 1), (1, 4)] {
+        let d = Malo(cual, false.into());
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            descomprimir(&f, 0, z.len() as u64, Config { hilos, zona: 20_000, espera: 1 }, &d).is_ok()
+        }));
+        assert!(r.is_err());
+    }
+}
