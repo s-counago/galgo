@@ -6,7 +6,7 @@ set -e
 cd "$(dirname "$0")/.."
 semilla=${1:-860008013}
 [ $# -gt 0 ] && shift
-monstruos=${*:-abismo ovillo guiones}
+monstruos=${*:-abismo ovillo guiones gigapixel}
 t=target/duelo
 mkdir -p $t/out
 [ -d $t/arena ] || git clone -q https://github.com/devruso-php-caca/pdf-arena $t/arena
@@ -23,6 +23,8 @@ cc -std=c11 -O3 -I $mu/include $t/arena/medir/adaptadores/quijote/*.c $mu/build/
 cargo build --release
 for m in $monstruos; do
     f=$t/out/singularidad_$m.pdf
-    [ -f $f ] || python3 $t/arena/generar.py $m --semilla "$semilla" --out $t/out > /dev/null
+    # El gigapíxel, más pequeño: entero no cabe en la caché de un Mac del CI y se mediría el disco.
+    case $m in gigapixel) mas="--lado 30000" ;; *) mas= ;; esac
+    [ -f $f ] || python3 $t/arena/generar.py $m --semilla "$semilla" $mas --out $t/out > /dev/null
 done
 python3 banco/arena.py $t $monstruos

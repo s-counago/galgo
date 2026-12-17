@@ -8,6 +8,7 @@
 //!
 //! Los dos son sumas, así que un path se puede repartir entre hilos y juntar después.
 use crate::contenido::{es_rectangulo, sub, Caja, Estilo, Forma, Pieza, Recorte, Tipo, Tramo};
+use crate::pintura::Pintura;
 use std::f32::consts::PI;
 use std::sync::Arc;
 
@@ -183,11 +184,11 @@ impl Pintor {
                         self.caja(c, &p.color, recorte, rec);
                     }
                 }
-                Tipo::Trazo if t.estilos[p.estilo as usize].tono < 1.0 => self.trazo_tenue(t, p, rec),
-                Tipo::Relleno | Tipo::RellenoPar if p.b == p.a + 1 && self.menudo(t, p, rec) => {}
+                Tipo::Trazo if p.pintura == 0 && t.estilos[p.estilo as usize].tono < 1.0 => self.trazo_tenue(t, p, rec),
+                Tipo::Relleno | Tipo::RellenoPar if p.pintura == 0 && p.b == p.a + 1 && self.menudo(t, p, rec) => {}
                 _ => {
                     self.acumular(t, p.a, p.b, p.tipo, t.estilos.get(p.estilo as usize));
-                    revelar(&mut self.lz, &mut self.ac, &p.color, p.tipo == Tipo::RellenoPar, rec);
+                    revelar(&mut self.lz, &mut self.ac, &Tinta::de(t, p), p.tipo == Tipo::RellenoPar, rec);
                 }
             }
         }
@@ -671,7 +672,7 @@ impl Pintor {
         let color = [p.color[0], p.color[1], p.color[2], p.color[3] * e.tono];
         if pluma.minimo * 2.0 < 1.0 {
             self.acumular(t, p.a, p.b, Tipo::Trazo, Some(&e));
-            revelar(&mut self.lz, &mut self.ac, &color, false, rec);
+            revelar(&mut self.lz, &mut self.ac, &Tinta { color, pintura: None }, false, rec);
             return;
         }
         let pre = [color[0] * color[3], color[1] * color[3], color[2] * color[3], color[3]];
@@ -849,8 +850,21 @@ fn mezclar(d: &mut [f32; 4], color: &[f32; 4], cob: f32) {
     }
 }
 
-/// Pinta lo acumulado con un color sin premultiplicar, y deja los planos a cero.
-pub fn revelar(lz: &mut Lienzo, ac: &mut Acumulado, color: &[f32; 4], par: bool, rec: Option<&Recorte>) {
+/// Con qué se pinta: un color sin premultiplicar o, si hay pintura, su opacidad.
+pub struct Tinta<'a> {
+    pub color: [f32; 4],
+    pub pintura: Option<&'a Pintura>,
+}
+impl Tinta<'_> {
+    pub fn de<'a>(t: &'a Tramo, p: &Pieza) -> Tinta<'a> {
+        let tono = if p.tipo == Tipo::Trazo { t.estilos[p.estilo as usize].tono } else { 1.0 };
+        let c = p.color;
+        Tinta { color: [c[0], c[1], c[2], c[3] * tono], pintura: p.pintura.checked_sub(1).map(|i| &*t.pinturas[i as usize]) }
+    }
+}
+
+/// Pinta lo acumulado y deja los planos a cero.
+pub fn revelar(lz: &mut Lienzo, ac: &mut Acumulado, tinta: &Tinta, par: bool, rec: Option<&Recorte>) {
     let (a, b) = (ac.vueltas.caja, ac.fino.caja);
     let c = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
     if c[0] >= c[2] {
@@ -859,7 +873,9 @@ pub fn revelar(lz: &mut Lienzo, ac: &mut Acumulado, color: &[f32; 4], par: bool,
     }
     let (hay_v, hay_f) = (!ac.vueltas.vacio(), !ac.fino.vacio());
     let paso = lz.w + 2;
-    let color = [color[0] * color[3], color[1] * color[3], color[2] * color[3], color[3]];
+    let c0 = tinta.color;
+    let color = [c0[0] * c0[3], c0[1] * c0[3], c0[2] * c0[3], c0[3]];
+    let mut colores = Vec::new();
     let r = rec.map_or([0, 0, i32::MAX, i32::MAX], |r| r.caja);
     let (rx0, rx1) = ((r[0].max(0) as usize).max(c[0]), (r[2].max(0) as usize).min(c[2]));
     let mascara = rec.filter(|r| r.tiene_mascara());
@@ -897,6 +913,15 @@ pub fn revelar(lz: &mut Lienzo, ac: &mut Acumulado, color: &[f32; 4], par: bool,
         let b = cob.iter().rposition(|&v| v > NADA).unwrap() + 1;
         lz.marcar(f, rx0 + a, rx0 + b);
         let p = f * lz.w + rx0;
+        if let Some(q) = tinta.pintura {
+            colores.resize(b - a, [0f32; 4]);
+            q.fila(rx0 + a, y as usize, &c0, &mut colores);
+            for ((d, &v), c) in lz.px[p + a..p + b].iter_mut().zip(&cob[a..b]).zip(&colores) {
+                let o = c[3] * c0[3];
+                mezclar(d, &[c[0] * o, c[1] * o, c[2] * o, o], v);
+            }
+            continue;
+        }
         for (d, &v) in lz.px[p + a..p + b].iter_mut().zip(&cob[a..b]) {
             if v > NADA {
                 mezclar(d, &color, v);

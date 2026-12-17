@@ -489,6 +489,11 @@ impl Documento {
             .collect()
     }
 
+    /// Si el único filtro es un Flate sin predictor: se puede ir usando mientras se descomprime.
+    pub fn es_flate_simple(&self, fl: &Flujo) -> Res<bool> {
+        Ok(matches!(&self.filtros(fl)?[..], [(n, p)] if (**n == *b"FlateDecode" || **n == *b"Fl") && predictor(p) == 1))
+    }
+
     /// Los datos del flujo con todos los filtros quitados.
     pub fn datos(&self, fl: &Flujo) -> Res<Vec<u8>> {
         self.datos_de(fl, None, 0)

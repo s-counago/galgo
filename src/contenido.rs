@@ -5,7 +5,8 @@
 //! se parchean los colores y los grosores; si falla algo que afecta a la geometría, el trozo se repite.
 use crate::documento::{error, Documento, Res};
 use crate::fuente::Fuente;
-use crate::objeto::{es_blanco, numero, Dic, Obj};
+use crate::objeto::{es_blanco, numero, Dic, Flujo, Obj};
+use crate::pintura::{a_rgb, decode, Guardadas, Imagen, Muestras, Pintura};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
@@ -195,6 +196,8 @@ pub struct Pieza {
     pub estilo: u32,
     /// Índice en `Tramo::recortes` más uno.
     pub recorte: u32,
+    /// Índice en `Tramo::pinturas` más uno. Cero si el color es uniforme.
+    pub pintura: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -236,6 +239,7 @@ pub struct Tramo {
     pub piezas: Vec<Pieza>,
     pub estilos: Vec<Estilo>,
     pub recortes: Vec<Arc<Recorte>>,
+    pub pinturas: Vec<Arc<Pintura>>,
 }
 impl Tramo {
     /// Lo deja como nuevo, pero con su memoria.
@@ -247,6 +251,7 @@ impl Tramo {
         self.piezas.clear();
         self.estilos.clear();
         self.recortes.clear();
+        self.pinturas.clear();
     }
 }
 /// Puntos del subtrazado `i` y si está cerrado.
@@ -324,6 +329,9 @@ pub struct Contexto<'a> {
     /// Tamaño del lienzo en píxeles.
     pub w: usize,
     pub h: usize,
+    pub imagenes: Guardadas,
+    /// Bytes sin comprimir a partir de los cuales una imagen se reduce sin guardarla.
+    pub imagen_enorme: u64,
 }
 
 // --------------------------------------------------------------------------------------------- léxico
@@ -1124,7 +1132,7 @@ impl<'a> Interprete<'a> {
         if h != 0 {
             self.parches.push(self.t.piezas.len() as u32);
         }
-        self.t.piezas.push(Pieza { tipo, her: h, a, b, color: [c[0], c[1], c[2], alfa], estilo, recorte });
+        self.t.piezas.push(Pieza { tipo, her: h, a, b, color: [c[0], c[1], c[2], alfa], estilo, recorte, pintura: 0 });
     }
     fn estilo_actual(&mut self, tono: f32) -> u32 {
         if let Some(i) = self.estilo {
@@ -1293,14 +1301,9 @@ impl<'a> Interprete<'a> {
         self.color(trazo, v);
     }
     fn color(&mut self, trazo: bool, v: &[f64]) {
-        let f = |x: f64| x.clamp(0.0, 1.0) as f32;
-        let c = match *v {
-            [g] => [f(g); 3],
-            [r, g, b] => [f(r), f(g), f(b)],
-            // La conversión de la especificación (10.4.2.4).
-            [c, m, y, k] => [f(1.0 - c - k), f(1.0 - m - k), f(1.0 - y - k)],
-            _ => [0.0; 3],
-        };
+        let mut f = [0f32; 4];
+        f.iter_mut().zip(v).for_each(|(f, &v)| *f = v as f32);
+        let c = a_rgb(&f[..v.len().min(4)]);
         if trazo {
             self.e.trazo = c;
             self.e.her &= !her::TRAZO;
@@ -1334,13 +1337,15 @@ impl<'a> Interprete<'a> {
     }
     /// Cuántas componentes tiene un espacio de color.
     fn espacio(&mut self, nombre: &[u8]) -> Res<usize> {
-        let o = match nombre {
-            b"DeviceGray" => return Ok(1),
-            b"DeviceRGB" => return Ok(3),
-            b"DeviceCMYK" => return Ok(4),
-            b"Pattern" => return error("Galgo todavía no dibuja patrones"),
-            n => self.recurso("ColorSpace", n)?,
-        };
+        match nombre {
+            b"DeviceGray" => Ok(1),
+            b"DeviceRGB" => Ok(3),
+            b"DeviceCMYK" => Ok(4),
+            b"Pattern" => error("Galgo todavía no dibuja patrones"),
+            n => self.componentes(self.recurso("ColorSpace", n)?),
+        }
+    }
+    fn componentes(&self, o: Obj) -> Res<usize> {
         let doc = self.cx.doc;
         let familia = match &o {
             Obj::Lista(l) if !l.is_empty() => doc.resolver(&l[0])?,
@@ -1550,12 +1555,94 @@ impl<'a> Interprete<'a> {
 
     // --------------------------------------------------------------------------------- formularios
 
+    /// Cómo se leen las muestras de una imagen. Con `gris`, la de una máscara.
+    fn muestras(&self, fl: &Flujo, gris: bool) -> Res<Muestras> {
+        let doc = self.cx.doc;
+        let d = &fl.dic;
+        let lado = |k| match doc.get(d, k)?.num() {
+            Some(v) if (1.0..=1e9).contains(&v) => Ok(v as usize),
+            _ => error("tamaño de imagen inválido"),
+        };
+        let (w, h) = (lado("Width")?, lado("Height")?);
+        let plantilla = doc.get(d, "ImageMask")? == Obj::Bool(true);
+        let bits = if plantilla { 1 } else { doc.get(d, "BitsPerComponent")?.ent().unwrap_or(8) };
+        if !matches!(bits, 1 | 2 | 4 | 8 | 16) {
+            return error("bits por componente inválidos");
+        }
+        let cs = if plantilla { Obj::Nulo } else { doc.get(d, "ColorSpace")? };
+        let mut paleta = None;
+        let n = match &cs {
+            _ if plantilla => 1,
+            Obj::Lista(l) if l.len() >= 4 && doc.resolver(&l[0])?.es_nombre("Indexed") => {
+                let k = self.componentes(doc.resolver(&l[1])?)?;
+                let t = match doc.resolver(&l[3])? {
+                    Obj::Cadena(c) => c.to_vec(),
+                    Obj::Flujo(f) => doc.datos(&f)?,
+                    _ => return error("paleta inválida"),
+                };
+                let color = |c: &[u8]| {
+                    let mut v = [0f32; 4];
+                    v.iter_mut().zip(c).for_each(|(v, &c)| *v = c as f32 / 255.0);
+                    a_rgb(&v[..k]).map(|v| (v * 255.0 + 0.5) as u8)
+                };
+                paleta = Some(t.chunks_exact(k).map(color).collect());
+                1
+            }
+            _ => self.componentes(cs)?,
+        };
+        if gris && (n != 1 || paleta.is_some()) {
+            return error("la máscara de una imagen no es gris");
+        }
+        let max = if paleta.is_some() { ((1u32 << bits) - 1) as f32 } else { 1.0 };
+        let decode = decode(&doc.get(d, "Decode")?, n, [0.0, max]);
+        Ok(Muestras { flujo: fl.clone(), w, h, bits: bits as usize, n, decode, paleta, clave: None })
+    }
+    fn imagen(&mut self, fl: &Flujo) -> Res<()> {
+        let doc = self.cx.doc;
+        // En una plantilla, o en una máscara, se pinta donde la muestra vale 0.
+        let invertir = |mut m: Muestras| {
+            m.decode.iter_mut().for_each(|d| *d = [1.0 - d[0], 1.0 - d[1]]);
+            m
+        };
+        let m = self.muestras(fl, false)?;
+        let (color, alfa) = if doc.get(&fl.dic, "ImageMask")? == Obj::Bool(true) {
+            (None, Some(invertir(m)))
+        } else {
+            let alfa = match (doc.get(&fl.dic, "SMask")?, doc.get(&fl.dic, "Mask")?) {
+                (Obj::Flujo(s), _) if s.dic.tiene("Matte") => return error("Galgo todavía no conoce /Matte"),
+                (Obj::Flujo(s), _) => Some(self.muestras(&s, true)?),
+                (_, Obj::Flujo(s)) => Some(invertir(self.muestras(&s, true)?)),
+                (_, Obj::Lista(l)) if l.len() >= 2 * m.n => {
+                    let v = |i: usize| l[i].ent().unwrap_or(0).clamp(0, u32::MAX as i64) as u32;
+                    let clave = (0..m.n).map(|i| [v(2 * i), v(2 * i + 1)]).collect();
+                    Some(Muestras { clave: Some(clave), ..self.muestras(fl, false)? })
+                }
+                _ => None,
+            };
+            (Some(m), alfa)
+        };
+        // Un path a medias alrededor de un Do no es válido: se pierde.
+        self.olvidar_path();
+        let m = self.e.ctm;
+        let det = m[0] * m[3] - m[1] * m[2];
+        if !(m.iter().all(|v| v.is_finite()) && (1e-100..1e100).contains(&det.abs())) {
+            return Ok(());
+        }
+        let a = self.ini;
+        self.rectangulo(0.0, 0.0, 1.0, 1.0);
+        self.pieza(Tipo::Relleno, a, a + 1);
+        self.t.pinturas.push(Arc::new(Pintura::Imagen(Imagen { color, alfa, m, lista: OnceLock::new() })));
+        self.t.piezas.last_mut().unwrap().pintura = self.t.pinturas.len() as u32;
+        self.olvidar_path();
+        Ok(())
+    }
+
     fn formulario(&mut self, b: &[u8]) -> Res<()> {
         let o = self.recurso("XObject", &b[self.nombre.0..self.nombre.1])?;
         let Obj::Flujo(fl) = &o else { return Ok(()) };
         let doc = self.cx.doc;
-        if !doc.get(&fl.dic, "Subtype")?.es_nombre("Form") {
-            return error("Galgo todavía no dibuja imágenes");
+        if doc.get(&fl.dic, "Subtype")?.es_nombre("Image") {
+            return self.imagen(fl);
         }
         if self.nivel > 64 {
             return error("formularios demasiado anidados");

@@ -2,8 +2,8 @@
 
 Lector de PDF con motor propio, en Rust y sin dependencias, para [PDF arena](https://github.com/devruso-php-caca/pdf-arena).
 
-**Estado:** abre PDFs, encuentra cualquier página y dibuja su contenido vectorial: paths, trazos, guiones, recortes y texto en
-Helvetica. Todavía no dibuja imágenes, sombreados, patrones ni transparencias; si una página los usa, da un error en vez de una
+**Estado:** abre PDFs, encuentra cualquier página y dibuja paths, trazos, guiones, recortes, imágenes y texto en
+Helvetica. Todavía no dibuja sombreados, patrones ni transparencias; si una página los usa, da un error en vez de una
 imagen incompleta.
 
 - `src/inflar.rs`: núcleo Deflate, con marcadores para la ventana desconocida, y buscador de bloques.
@@ -14,6 +14,7 @@ imagen incompleta.
 - `src/contenido.rs`: intérprete del contenido. Cada hilo interpreta su trozo suponiendo el estado gráfico con el que empieza, y
   al coserlos se comprueba.
 - `src/pintor.rs`: rasterizador por área cubierta exacta, con tratamiento aparte para lo mucho más fino que un píxel.
+- `src/pintura.rs`: lo que pinta sin ser un color uniforme. Las imágenes enormes se reducen mientras se descomprimen.
 - `src/dibujo.rs`: de página a imagen. Lo pequeño se pinta por franjas; lo enorme, por capas que se componen en orden.
 - `src/fuente.rs`: lector mínimo de TrueType.
 - `src/main.rs`: el adaptador de la arena.

@@ -9,7 +9,8 @@ use crate::documento::{error, Documento, Error, Res};
 use crate::flujo::{a_bytes, descomprimir, Config, Destino, Tabla};
 use crate::hilos::{nucleos, paralelo};
 use crate::objeto::{Flujo, Obj};
-use crate::pintor::{revelar, Acumulado, Capa, Lienzo, Pintor};
+use crate::pintor::{revelar, Acumulado, Capa, Lienzo, Pintor, Tinta};
+use crate::pintura::Pintura;
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
@@ -37,10 +38,12 @@ pub struct Ajustes {
     pub enorme: u64,
     /// Bytes comprimidos de cada trozo. Pequeños, para que lo que sale quepa en la caché.
     pub zona: usize,
+    /// Bytes sin comprimir a partir de los cuales una imagen se reduce sin guardarla.
+    pub imagen: u64,
 }
 impl Default for Ajustes {
     fn default() -> Self {
-        Ajustes { enorme: 1 << 20, zona: 256 * 1024 }
+        Ajustes { enorme: 1 << 20, zona: 256 * 1024, imagen: 48 << 20 }
     }
 }
 
@@ -63,7 +66,7 @@ pub fn dibujar_con(doc: &Documento, p: &Pagina, lado: usize, aj: Ajustes) -> Res
         _ => [s, 0.0, 0.0, -s, -c[0] * s, c[3] * s],
     };
     let o = Obra {
-        cx: Contexto { doc, recursos: p.recursos.clone(), w, h },
+        cx: Contexto { doc, recursos: p.recursos.clone(), w, h, imagenes: Default::default(), imagen_enorme: aj.imagen },
         costura: Mutex::new(Costura {
             pos: 0,
             espera: Vec::new(),
@@ -116,11 +119,29 @@ pub fn dibujar_con(doc: &Documento, p: &Pagina, lado: usize, aj: Ajustes) -> Res
     let mut rgb = vec![0u8; w * h * 3];
     if por_capas {
         paralelo(nucleos(), || (), |_, _| while o.pintar() {});
+        if let Some(e) = o.error.into_inner().unwrap() {
+            return Err(e);
+        }
         let a = o.acabado.into_inner().unwrap();
         debug_assert!(a.aparcadas.is_empty());
         por_franjas(&mut rgb, w, h, nucleos(), |f0, sal| Lienzo::a_rgb(&a.lz.px[f0 * w..][..sal.len() / 3], sal));
     } else {
         let t = o.trabajos.into_inner().unwrap();
+        // Las pinturas pequeñas se preparan a la vez; cada grande, con todos los hilos.
+        let todas: Vec<&Pintura> = t.iter().flat_map(|t| t.pinturas()).collect();
+        let pequenas: Vec<&Pintura> = todas.iter().copied().filter(|p| !p.es_grande()).collect();
+        let fallo = Mutex::new(None);
+        paralelo(pequenas.len(), || (), |_, i| {
+            if let Err(e) = pequenas[i].preparar(&o.cx) {
+                fallo.lock().unwrap().get_or_insert(e);
+            }
+        });
+        if let Some(e) = fallo.into_inner().unwrap() {
+            return Err(e);
+        }
+        for p in todas.iter().filter(|p| p.es_grande()) {
+            p.preparar(&o.cx)?;
+        }
         // Con muy poco que pintar, arrancar los hilos cuesta más.
         let peso: usize = t.iter().map(|t| t.peso()).sum();
         let n = if peso < 64 && w * h < 1 << 16 { 1 } else { nucleos() * 3 };
@@ -185,7 +206,7 @@ struct Reparto {
 impl Reparto {
     fn revelar(&self, a: &mut Acumulado, lz: &mut Lienzo) {
         let recorte = self.pieza.recorte.checked_sub(1).map(|i| &*self.tramo.recortes[i as usize]);
-        revelar(lz, a, &self.pieza.color, self.pieza.tipo == Tipo::RellenoPar, recorte);
+        revelar(lz, a, &Tinta::de(&self.tramo, &self.pieza), self.pieza.tipo == Tipo::RellenoPar, recorte);
     }
     fn acumular(&self, i: usize, p: &mut Pintor) {
         let (t, r) = &self.lotes[i];
@@ -198,6 +219,13 @@ impl Trabajo {
             Trabajo::Piezas { piezas, tramo, .. } => piezas.len() + tramo.subs.len(),
             Trabajo::Path(_) => 1 << 20,
         }
+    }
+    fn pinturas(&self) -> impl Iterator<Item = &Pintura> {
+        let (t, p) = match self {
+            Trabajo::Piezas { tramo, piezas, .. } => (tramo, &tramo.piezas[piezas.clone()]),
+            Trabajo::Path(r) => (&r.tramo, std::slice::from_ref(&r.pieza)),
+        };
+        p.iter().filter_map(|p| p.pintura.checked_sub(1)).map(|i| &*t.pinturas[i as usize])
     }
     fn en_franja(&self, p: &mut Pintor) {
         match self {
@@ -270,9 +298,7 @@ impl Destino for Obra<'_> {
 
 impl Obra<'_> {
     fn es_enorme(&self, f: &Flujo, enorme: u64) -> Res<bool> {
-        let filtros = self.cx.doc.filtros(f)?;
-        let flate = matches!(&filtros[..], [(n, p)] if (**n == *b"FlateDecode" || **n == *b"Fl") && p.dic().is_none_or(|d| d.get("Predictor").ent().unwrap_or(1) <= 1));
-        Ok(flate && self.cx.doc.situar(f)?.1 >= enorme)
+        Ok(self.cx.doc.es_flate_simple(f)? && self.cx.doc.situar(f)?.1 >= enorme)
     }
 
     fn tramo_libre(&self) -> Tramo {
@@ -434,6 +460,13 @@ impl Obra<'_> {
             self.pendientes.store(q.len(), Release);
             t
         };
+        for p in t.pinturas() {
+            if let Err(e) = p.preparar(&self.cx) {
+                // Se sigue sin ella: la página ya va a dar error.
+                self.error.lock().unwrap().get_or_insert(e);
+                self.roto.store(true, Relaxed);
+            }
+        }
         let mut p = self.pintores.lock().unwrap().pop().unwrap_or_else(|| Pintor::nuevo(self.cx.w, 0, self.cx.h));
         match t {
             Trabajo::Piezas { orden, tramo, piezas } => {

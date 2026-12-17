@@ -15,10 +15,14 @@ fn real(s: &mut u64, a: f64, b: f64) -> f64 {
 
 /// Un PDF de una página con esos contenidos.
 fn pdf(nombre: &str, caja: &str, extra: &str, contenidos: &[&str]) -> Documento {
+    pdf_con(nombre, caja, extra, contenidos, "", &[])
+}
+/// Con más recursos y más objetos, que se numeran desde el 100. Cada uno es su diccionario y, si es un flujo, sus datos.
+fn pdf_con(nombre: &str, caja: &str, extra: &str, contenidos: &[&str], mas: &str, objetos: &[(String, Vec<u8>)]) -> Documento {
     let mut b = b"%PDF-1.7\n".to_vec();
     let mut pos = vec![];
     let refs: String = (0..contenidos.len()).map(|i| format!("{} 0 R ", i + 4)).collect();
-    let recursos = "<</Font<</F1 3 0 R>>/ExtGState<</T<</ca 0.5/CA 0.25>>>>/ColorSpace<</Gris[/CalGray<<>>]>>>>";
+    let recursos = "<</Font<</F1 3 0 R>>/ExtGState<</T<</ca 0.5/CA 0.25>>>>/ColorSpace<</Gris[/CalGray<<>>]>>";
     for o in [
         "<</Type/Catalog/Pages 2 0 R>>".to_string(),
         format!("<</Type/Pages/Kids[{} 0 R]/Count 1>>", contenidos.len() + 4),
@@ -35,13 +39,30 @@ fn pdf(nombre: &str, caja: &str, extra: &str, contenidos: &[&str]) -> Documento 
         b.extend(b"\nendstream endobj\n");
     }
     pos.push(b.len());
-    b.extend(format!("{} 0 obj<</Type/Page/Parent 2 0 R/MediaBox[{caja}]{extra}/Resources{recursos}/Contents[{refs}]>>endobj\n", pos.len()).bytes());
+    b.extend(format!("{} 0 obj<</Type/Page/Parent 2 0 R/MediaBox[{caja}]{extra}/Resources{recursos}{mas}>>/Contents[{refs}]>>endobj\n", pos.len()).bytes());
+    let mut otros = vec![];
+    for (i, (d, v)) in objetos.iter().enumerate() {
+        otros.push(b.len());
+        if v.is_empty() {
+            b.extend(format!("{} 0 obj{d}endobj\n", i + 100).bytes());
+            continue;
+        }
+        let z = miniz_oxide::deflate::compress_to_vec_zlib(v, 1);
+        b.extend(format!("{} 0 obj<<{d}/Filter/FlateDecode/Length {}>>stream\n", i + 100, z.len()).bytes());
+        b.extend(z);
+        b.extend(b"\nendstream endobj\n");
+    }
     let x = b.len();
     b.extend(format!("xref\n0 {}\n0000000000 65535 f \n", pos.len() + 1).bytes());
     for p in &pos {
         b.extend(format!("{p:010} 00000 n \n").bytes());
     }
-    b.extend(format!("trailer<</Size {}/Root 1 0 R>>\nstartxref\n{x}\n%%EOF", pos.len() + 1).bytes());
+    b.extend(format!("100 {}\n", otros.len()).bytes());
+    for p in &otros {
+        b.extend(format!("{p:010} 00000 n \n").bytes());
+    }
+    let total = if otros.is_empty() { pos.len() + 1 } else { 100 + otros.len() };
+    b.extend(format!("trailer<</Size {total}/Root 1 0 R>>\nstartxref\n{x}\n%%EOF").bytes());
     let p = std::env::temp_dir().join(format!("galgo_dib_{}_{nombre}.pdf", std::process::id()));
     std::fs::write(&p, b).unwrap();
     Documento::abrir(p).unwrap()
@@ -303,9 +324,9 @@ fn a_trozos_sale_lo_mismo() {
             c = vec![t[..k].into(), t[k..].into()];
         }
         let d = pdf("trozos", "0 0 200 200", "", &c.iter().map(|c| &c[..]).collect::<Vec<_>>());
-        let a = pintar(&d, 150, Ajustes { enorme: u64::MAX, zona: 1 }).unwrap();
+        let a = pintar(&d, 150, Ajustes { enorme: u64::MAX, ..Ajustes::default() }).unwrap();
         for zona in [4096, 20_000] {
-            let b = pintar(&d, 150, Ajustes { enorme: 0, zona }).unwrap();
+            let b = pintar(&d, 150, Ajustes { enorme: 0, zona, ..Ajustes::default() }).unwrap();
             let peor = a.rgb.iter().zip(&b.rgb).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
             let n = a.rgb.iter().zip(&b.rgb).filter(|(x, y)| x.abs_diff(**y) > 1).count();
             // Por franjas o por capas cambia el orden de los redondeos.
@@ -331,11 +352,153 @@ fn lo_corrupto_no_rompe_nada() {
         }
         let d = pdf("roto", "0 0 200 200", "", &[&String::from_utf8(b).unwrap()]);
         let _ = pintar(&d, 100, Ajustes::default());
-        let _ = pintar(&d, 100, Ajustes { enorme: 0, zona: 4096 });
+        let _ = pintar(&d, 100, Ajustes { enorme: 0, zona: 4096, ..Ajustes::default() });
         if caso % 10 == 0 {
             // Números disparatados.
             let d = pdf("enormes", "0 0 200 200", "", &["1e9 w 99999999999999999999 0 m -99999999999999999999 7 l 5 9999999999999 l B 1000000 0 0 1000000 0 0 cm 0 0 m 1 1 l 2 0 l 1 w S 0 0 1 1 re B* .000000001 0 0 0 0 0 cm 5 w 0 0 m 1 1 l S"]);
             pintar(&d, 100, Ajustes::default()).unwrap();
         }
     }
+}
+
+/// Una imagen al azar: su diccionario, sus datos y su color de verdad, con opacidad, en cada muestra.
+fn imagen_al_azar(s: &mut u64, w: usize, h: usize) -> (String, Vec<u8>, Vec<[f64; 3]>) {
+    let bits = [1, 2, 4, 8, 8, 16][azar(s) as usize % 6];
+    let max = ((1u64 << bits) - 1) as f64;
+    let (cs, n) = [("/DeviceGray", 1), ("/DeviceRGB", 3), ("/DeviceCMYK", 4), ("[/Indexed/DeviceRGB 1<102030F0B070>]", 1), ("[/CalRGB<<>>]", 3)][azar(s) as usize % 5];
+    let indexada = cs.contains("Indexed");
+    let (bits, max) = if indexada { (1, 1.0) } else { (bits, max) };
+    let inversa = azar(s) % 3 == 0 && !indexada;
+    let mut d = format!("/Type/XObject/Subtype/Image/Width {w}/Height {h}/BitsPerComponent {bits}/ColorSpace{cs}");
+    if inversa {
+        write!(d, "/Decode[{}]", "1 0 ".repeat(n)).unwrap();
+    }
+    let (mut datos, mut color) = (vec![], vec![]);
+    for y in 0..h {
+        let (mut acum, mut k) = (0u64, 0);
+        for x in 0..w {
+            let mut v = [0.0; 4];
+            for (c, v) in v[..n].iter_mut().enumerate() {
+                // Manchas, para que no se quede todo en un gris medio, y algo de ruido.
+                let base = if (x / 5 + y / 4 + c) % 3 == 0 { 0.9 } else { 0.1 };
+                let m = ((base + real(s, -0.1, 0.1)) * max).round() as u64;
+                *v = if inversa { 1.0 - m as f64 / max } else { m as f64 / max };
+                (acum, k) = (acum << bits | m, k + bits);
+                while k >= 8 {
+                    datos.push((acum >> (k - 8)) as u8);
+                    k -= 8;
+                }
+            }
+            color.push(match n {
+                _ if indexada => [[16.0, 32.0, 48.0], [240.0, 176.0, 112.0]][v[0] as usize].map(|c| c / 255.0),
+                1 => [v[0]; 3],
+                3 => [v[0], v[1], v[2]],
+                _ => [v[0], v[1], v[2]].map(|c| (1.0 - c - v[3]).clamp(0.0, 1.0)),
+            });
+        }
+        if k > 0 {
+            datos.push((acum << (8 - k)) as u8);
+        }
+    }
+    (d, datos, color)
+}
+
+#[test]
+fn imagenes_como_a_fuerza_bruta() {
+    let mut s = 0xF070;
+    for caso in 0..90 {
+        let (w, h) = (1 + azar(&mut s) as usize % 90, 1 + azar(&mut s) as usize % 90);
+        let (mut d, datos, color) = imagen_al_azar(&mut s, w, h);
+        let (a, b) = (real(&mut s, 5.0, 60.0), real(&mut s, 5.0, 60.0));
+        let (e, f) = (real(&mut s, -10.0, 20.0), real(&mut s, -10.0, 20.0));
+        let m = match caso % 5 {
+            0 => [a, 0.0, 0.0, b, e, f],
+            1 => [-a, 0.0, 0.0, b, 40.0 - e, f],
+            2 => [0.0, a, b, 0.0, e, f],
+            3 => [0.0, a, -b, 0.0, 40.0 - e, f],
+            _ => [a, real(&mut s, -20.0, 20.0), real(&mut s, -20.0, 20.0), b, e, f],
+        };
+        // Una de cada tres, con máscara de otro tamaño.
+        let (mw, mh) = (1 + azar(&mut s) as usize % 30, 1 + azar(&mut s) as usize % 30);
+        let modo = azar(&mut s) % 6;
+        let mut opacidad = vec![1.0; mw * mh];
+        let mut objetos = vec![];
+        if modo < 2 {
+            let gris: Vec<u8> = (0..mw * mh).map(|i| if i / 3 % 2 == 0 { 255 } else { (azar(&mut s) % 100) as u8 }).collect();
+            opacidad = gris.iter().map(|&g| g as f64 / 255.0).collect();
+            d += "/SMask 101 0 R";
+            objetos.push((format!("/Type/XObject/Subtype/Image/Width {mw}/Height {mh}/BitsPerComponent 8/ColorSpace/DeviceGray"), gris));
+        }
+        objetos.insert(0, (d, datos));
+        let t = format!("q {} cm /Im Do Q", m.map(|v| format!("{v:.5}")).join(" "));
+        let doc = pdf_con("imagen", "0 0 40 40", "", &[&t], "/XObject<</Im 100 0 R>>", &objetos);
+        let det = m[0] * m[3] - m[1] * m[2];
+        let ver = |x: f64, y: f64| -> [f64; 3] {
+            let (u, v) = ((m[3] * (x - m[4]) - m[2] * (y - m[5])) / det, (-m[1] * (x - m[4]) + m[0] * (y - m[5])) / det);
+            if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+                return [1.0; 3];
+            }
+            let en = |w: usize, h: usize| (((1.0 - v) * h as f64) as usize).min(h - 1) * w + ((u * w as f64) as usize).min(w - 1);
+            let (c, a) = (color[en(w, h)], opacidad[en(mw, mh)]);
+            c.map(|c| c * a + 1.0 - a)
+        };
+        // Reduciéndola al vuelo las celdas se redondean a muestras enteras y el CMYK se promedia antes de convertirlo.
+        // Con máscara se promedian aparte el color y la opacidad, que pueden tener resoluciones distintas.
+        for (imagen, media, peor) in [(u64::MAX, 0.006, 0.2), (0, 0.02, 0.5)] {
+            let i = pintar(&doc, 40, Ajustes { imagen, ..Ajustes::default() }).unwrap();
+            let (mut suma, mut max) = (0.0, 0.0f64);
+            for p in 0..1600 {
+                let mut c = [0.0; 3];
+                for k in 0..256 {
+                    let v = ver((p % 40) as f64 + ((k % 16) as f64 + 0.5) / 16.0, 40.0 - (p / 40) as f64 - ((k / 16) as f64 + 0.5) / 16.0);
+                    (0..3).for_each(|j| c[j] += v[j] / 256.0);
+                }
+                for j in 0..3 {
+                    let d = (c[j] - i.rgb[p * 3 + j] as f64 / 255.0).abs();
+                    suma += d / 4800.0;
+                    max = max.max(d);
+                }
+            }
+            println!("caso {caso} {w}x{h} {m:?} modo {modo}: media {suma:.4}, peor {max:.3}");
+            let (media, peor) = if modo < 2 { (0.025, 0.5) } else { (media, peor) };
+            assert!(suma < media && max < peor, "caso {caso}, {w} x {h}, {m:.1?}, {}: media {suma:.4}, peor {max:.3}", objetos[0].0);
+        }
+    }
+}
+
+#[test]
+fn imagen_enorme_como_la_normal() {
+    let mut s = 0x1F1F;
+    for (caso, (cs, n)) in [("/DeviceRGB", 3), ("/DeviceGray", 1), ("/DeviceRGB", 3), ("/DeviceCMYK", 4), ("/DeviceRGB", 3)].into_iter().enumerate() {
+        let (w, h) = (1500 + azar(&mut s) as usize % 300, 1200 + azar(&mut s) as usize % 300);
+        let datos: Vec<u8> = (0..w * h * n).map(|i| (((i / n % w) / 40 + i / n / w / 30 + i % n) * 60 % 200 + azar(&mut s) as usize % 9) as u8).collect();
+        let d = format!("/Type/XObject/Subtype/Image/Width {w}/Height {h}/BitsPerComponent 8/ColorSpace{cs}{}", if caso == 2 { "/Decode[1 0 0 1 0 .5]" } else { "" });
+        let t = ["100 0 0 100 0 0 cm /Im Do", "0 -100 150 0 -30 100 cm /Im Do", "-250 0 0 250 150 -90 cm /Im Do", "80 0 0 80 10 10 cm /Im Do", "70 30 -30 70 30 0 cm /Im Do"][caso];
+        let doc = pdf_con("enorme", "0 0 100 100", "", &[t], "/XObject<</Im 100 0 R>>", &[(d, datos)]);
+        let a = pintar(&doc, 100, Ajustes { imagen: u64::MAX, ..Ajustes::default() }).unwrap();
+        let b = pintar(&doc, 100, Ajustes { imagen: 0, ..Ajustes::default() }).unwrap();
+        let dif: f64 = a.rgb.iter().zip(&b.rgb).map(|(x, y)| x.abs_diff(*y) as f64).sum::<f64>() / a.rgb.len() as f64;
+        println!("caso {caso}: {dif:.3}");
+        // El CMYK de esta prueba satura casi siempre, y ahí promediar antes de convertir se nota.
+        assert!(dif < if n == 4 { 4.0 } else { 1.0 }, "caso {caso}: diferencia media {dif:.2}");
+    }
+}
+
+#[test]
+fn plantillas_y_claves() {
+    let img = |d: &str| format!("/Type/XObject/Subtype/Image/Width 2/Height 2{d}");
+    let ver = |d: &str, v: &[u8], mas: Option<(String, Vec<u8>)>| {
+        let mut o = vec![(img(d), v.to_vec())];
+        o.extend(mas);
+        let doc = pdf_con("plantilla", "0 0 2 2", "", &["0 .2 1 rg 2 0 0 2 0 0 cm /Im Do"], "/XObject<</Im 100 0 R>>", &o);
+        pintar(&doc, 2, Ajustes::default()).unwrap().rgb
+    };
+    let (b, t) = ([255u8; 3], [0u8, 51, 255]);
+    // Arriba 0 1, abajo 1 0: pinta donde hay un 0.
+    assert_eq!(ver("/ImageMask true", &[0x40, 0x80], None), [t, b, b, t].concat());
+    assert_eq!(ver("/ImageMask true/Decode[1 0]", &[0x40, 0x80], None), [b, t, t, b].concat());
+    let g = |v: u8| [v; 3];
+    assert_eq!(ver("/BitsPerComponent 8/ColorSpace/DeviceGray/Mask[10 20]", &[10, 9, 21, 20], None), [b, g(9), g(21), b].concat());
+    let m = (img("/ImageMask true"), vec![0x40, 0x80]);
+    assert_eq!(ver("/BitsPerComponent 8/ColorSpace/DeviceGray/Mask 101 0 R", &[1, 2, 3, 4], Some(m)), [g(1), b, b, g(4)].concat());
 }

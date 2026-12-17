@@ -9,3 +9,4 @@ pub mod hilos;
 pub mod inflar;
 pub mod objeto;
 pub mod pintor;
+pub mod pintura;
