@@ -333,6 +333,11 @@ pub struct Contexto<'a> {
     /// Bytes sin comprimir a partir de los cuales una imagen se reduce sin guardarla.
     pub imagen_enorme: u64,
 }
+impl<'a> Contexto<'a> {
+    pub fn nuevo(doc: &'a Documento, recursos: Obj, w: usize, h: usize) -> Self {
+        Contexto { doc, recursos, w, h, imagenes: Default::default(), imagen_enorme: 48 << 20 }
+    }
+}
 
 // --------------------------------------------------------------------------------------------- léxico
 

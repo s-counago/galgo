@@ -8,7 +8,7 @@ fn main() {
     let p = d.pagina(a[2].parse::<u32>().unwrap() - 1).unwrap();
     let lado: usize = a.get(3).map_or(1000, |x| x.parse().unwrap());
     let s = lado as f64 / (p.cropbox[2] - p.cropbox[0]).max(p.cropbox[3] - p.cropbox[1]);
-    let cx = Contexto { doc: &d, recursos: p.recursos.clone(), w: lado, h: lado };
+    let cx = Contexto::nuevo(&d, p.recursos.clone(), lado, lado);
     let mut datos = Vec::new();
     let t = Instant::now();
     for o in d.contenidos(&p).unwrap() {

@@ -66,7 +66,7 @@ pub fn dibujar_con(doc: &Documento, p: &Pagina, lado: usize, aj: Ajustes) -> Res
         _ => [s, 0.0, 0.0, -s, -c[0] * s, c[3] * s],
     };
     let o = Obra {
-        cx: Contexto { doc, recursos: p.recursos.clone(), w, h, imagenes: Default::default(), imagen_enorme: aj.imagen },
+        cx: Contexto { imagen_enorme: aj.imagen, ..Contexto::nuevo(doc, p.recursos.clone(), w, h) },
         costura: Mutex::new(Costura {
             pos: 0,
             espera: Vec::new(),
