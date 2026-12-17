@@ -17,10 +17,40 @@ use std::sync::{Condvar, Mutex};
 /// Convierte un símbolo en su byte: 0..256 es él mismo y 0x8000.. apunta a la ventana.
 pub type Tabla = [u8; 65536];
 
+/// Escribe en `sal` los bytes de `datos`. La mayoría de los bloques no apunta a la ventana, y se copian de golpe.
+pub fn a_bytes(datos: &[u16], tabla: &Tabla, sal: &mut [u8]) {
+    const N: usize = 32;
+    let n = datos.len();
+    let sal = &mut sal[..n];
+    let mut i = 0;
+    while i + N <= n {
+        let (d, s): (&[u16; N], &mut [u8; N]) = (datos[i..i + N].try_into().unwrap(), (&mut sal[i..i + N]).try_into().unwrap());
+        if d.iter().fold(0, |a, b| a | b) & 0x8000 == 0 {
+            for k in 0..N {
+                s[k] = d[k] as u8;
+            }
+        } else {
+            for k in 0..N {
+                s[k] = tabla[d[k] as usize];
+            }
+        }
+        i += N;
+    }
+    for k in i..n {
+        sal[k] = tabla[datos[k] as usize];
+    }
+}
+
 /// Recibe trozos del flujo decodificado, desde varios hilos y en cualquier orden.
 pub trait Destino: Sync {
     /// `datos` son símbolos: el byte de cada uno es `tabla[símbolo]`. `pos` es la posición del primero.
     fn recibir(&self, pos: u64, datos: &[u16], tabla: &Tabla);
+    /// Trabajo que han dejado pendiente las entregas. Los hilos lo atienden antes de seguir descomprimiendo.
+    fn pendiente(&self) -> bool {
+        false
+    }
+    /// Hace una parte de lo pendiente, si queda algo.
+    fn trabajar(&self) {}
 }
 
 #[derive(Clone, Copy)]
@@ -88,6 +118,8 @@ struct Estado {
     bit: u64,
     pos: u64,
     acabado: bool,
+    /// Entregas y trabajos en marcha, que pueden dejar más trabajo.
+    en_curso: usize,
     error: Option<io::Error>,
     repetidas: u64,
 }
@@ -248,6 +280,7 @@ pub fn descomprimir(f: &File, pos: u64, len: u64, cfg: Config, destino: &impl De
         bit: 16,
         pos: 0,
         acabado: false,
+        en_curso: 0,
         error: None,
         repetidas: 0,
     });
@@ -262,6 +295,7 @@ pub fn descomprimir(f: &File, pos: u64, len: u64, cfg: Config, destino: &impl De
     enum Tarea {
         Decodificar(u64, Vec<u16>),
         Entregar(Cosido),
+        Trabajar,
     }
     let trabajar = || {
         let mut w = Trabajador { ent: Vec::new(), z: Box::default(), tabla: vec![0u8; 65536].try_into().unwrap() };
@@ -275,12 +309,19 @@ pub fn descomprimir(f: &File, pos: u64, len: u64, cfg: Config, destino: &impl De
                     return;
                 }
                 if let Some(c) = e.entregas.pop_front() {
+                    e.en_curso += 1;
                     break Tarea::Entregar(c);
                 }
-                if e.acabado {
-                    return;
+                if destino.pendiente() {
+                    e.en_curso += 1;
+                    break Tarea::Trabajar;
                 }
-                if e.proxima < fl.zonas {
+                if e.acabado {
+                    if e.en_curso == 0 {
+                        aviso.notify_all();
+                        return;
+                    }
+                } else if e.proxima < fl.zonas {
                     if let Some(b) = e.libres.pop() {
                         e.proxima += 1;
                         break Tarea::Decodificar(e.proxima - 1, b);
@@ -321,7 +362,17 @@ pub fn descomprimir(f: &File, pos: u64, len: u64, cfg: Config, destino: &impl De
                     e = estado.lock().unwrap();
                     e.libres.push(c.trozo.sal);
                     e.ventanas.push(c.ventana);
-                    aviso.notify_one();
+                    e.en_curso -= 1;
+                    if destino.pendiente() {
+                        aviso.notify_all();
+                    } else {
+                        aviso.notify_one();
+                    }
+                }
+                Tarea::Trabajar => {
+                    destino.trabajar();
+                    e = estado.lock().unwrap();
+                    e.en_curso -= 1;
                 }
             }
         }
@@ -348,9 +399,10 @@ unsafe impl Sync for Memoria {}
 impl Destino for Memoria {
     fn recibir(&self, pos: u64, datos: &[u16], tabla: &Tabla) {
         let k = (datos.len() as u64).min(self.n.saturating_sub(pos)) as usize;
-        for (i, &s) in datos[..k].iter().enumerate() {
+        if k > 0 {
             // Cada trozo del flujo se entrega una sola vez: nadie más escribe aquí.
-            unsafe { *self.p.add(pos as usize + i) = tabla[s as usize] };
+            let sal = unsafe { std::slice::from_raw_parts_mut(self.p.add(pos as usize), k) };
+            a_bytes(&datos[..k], tabla, sal);
         }
     }
 }

@@ -1,6 +1,7 @@
 //! Adaptador para la PDF arena:  galgo FICHERO.pdf LADO_PX PREFIJO PAGINA [PAGINA...]
 //! Una línea JSON por paso en la salida estándar; el protocolo está en medir/adaptadores/comun.h de la arena.
-use galgo::documento::{Documento, Res};
+use galgo::dibujo::dibujar;
+use galgo::documento::{error, Documento};
 use std::time::Instant;
 
 fn json(s: &str) -> String {
@@ -21,6 +22,7 @@ fn main() {
         eprintln!("uso: {} FICHERO LADO_PX PREFIJO PAGINA [PAGINA...]", a[0]);
         std::process::exit(2);
     }
+    let lado = a[2].parse().unwrap_or(0);
     println!("{{\"paso\":\"motor\",\"nombre\":\"Galgo\",\"version\":\"{}\"}}", env!("CARGO_PKG_VERSION"));
     let t = Instant::now();
     let abierto = Documento::abrir(&a[1]).and_then(|d| Ok((d.num_paginas()?, d)));
@@ -32,15 +34,25 @@ fn main() {
         }
     };
     println!("{{\"paso\":\"abrir\",\"s\":{:.6},\"paginas\":{n}}}", t.elapsed().as_secs_f64());
+    let mut fallos = 0;
     for p in &a[4..] {
         let p: u32 = p.parse().unwrap_or(0);
-        let r: Res<()> = match p {
-            0 => galgo::documento::error("la página no existe"),
-            p => doc.pagina(p - 1).and_then(|_| galgo::documento::error("Galgo todavía no dibuja")),
+        let t = Instant::now();
+        let r = match p {
+            0 => error("la página no existe"),
+            p => doc.pagina(p - 1).and_then(|g| Ok((dibujar(&doc, &g, lado)?, g.tamano()))),
         };
+        let s = t.elapsed().as_secs_f64();
+        let r = r.and_then(|(i, (w, h))| {
+            let mut b = format!("P6\n{} {}\n255\n", i.w, i.h).into_bytes();
+            b.extend_from_slice(&i.rgb);
+            std::fs::write(format!("{}_p{p}.ppm", a[3]), b)?;
+            Ok(println!("{{\"paso\":\"pagina\",\"n\":{p},\"s\":{s:.6},\"pt\":[{w:.3},{h:.3}],\"px\":[{},{}]}}", i.w, i.h))
+        });
         if let Err(e) = r {
             println!("{{\"paso\":\"pagina\",\"n\":{p},\"error\":{}}}", json(&e.0));
+            fallos = 1;
         }
     }
-    std::process::exit(1);
+    std::process::exit(fallos);
 }
