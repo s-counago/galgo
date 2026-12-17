@@ -1088,18 +1088,20 @@ impl<'a> Interprete<'a> {
     fn poner_lejos(&mut self, x: f64, y: f64) {
         let a = self.actual;
         let mut cortes = vec![];
-        for (p, q) in [(a.0, x), (a.1, y)] {
+        for (eje, p, q) in [(0, a.0, x), (1, a.1, y)] {
             for b in [-LEJOS, LEJOS] {
                 let t = (b - p) / (q - p);
                 if t > 0.0 && t < 1.0 {
-                    cortes.push(t);
+                    cortes.push((t, eje, b));
                 }
             }
         }
-        cortes.sort_by(f64::total_cmp);
+        cortes.sort_by(|a, b| a.0.total_cmp(&b.0));
         let apretar = |v: f64| if v > -LEJOS { v.min(LEJOS) as f32 } else { -LEJOS as f32 };
-        for t in cortes {
-            self.t.pts.push([apretar(a.0 + (x - a.0) * t), apretar(a.1 + (y - a.1) * t)]);
+        for (t, eje, b) in cortes {
+            let mut p = [a.0 + (x - a.0) * t, a.1 + (y - a.1) * t];
+            p[eje] = b; // que el redondeo no la meta dentro
+            self.t.pts.push(p.map(apretar));
         }
         self.t.pts.push([apretar(x), apretar(y)]);
         self.fuera = true;

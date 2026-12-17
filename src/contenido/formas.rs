@@ -283,7 +283,7 @@ impl<'a> Interprete<'a> {
         let (arreglo, letras) = (std::mem::take(&mut self.arreglo), std::mem::take(&mut self.letras));
         let vista = std::mem::take(&mut self.fuente_vista);
         let pila = self.pila.len();
-        (self.e.ctm, self.base, self.e.recorta) = (*m, *m, None);
+        (self.e.ctm, self.base, self.e.recorta, self.nombre) = (*m, *m, None, (0, 0));
         if let Some(r) = &f.recursos {
             self.recursos = r.clone();
         }
@@ -421,7 +421,9 @@ impl<'a> Interprete<'a> {
     #[allow(clippy::too_many_arguments)]
     fn estampar(&mut self, f: &Arc<Forma>, mut e: Estado, m: &Matriz, b: [f64; 4], lados: (f64, f64), paso: Option<[f64; 2]>, sin_color: bool, tipo: Tipo, path: Option<(u32, u32)>) {
         (e.ctm, e.recorte, e.recorta, e.tm, e.tlm) = (IDENTIDAD, None, None, IDENTIDAD, IDENTIDAD);
-        let lado = |s: f64| ((2.0 * s).clamp(32.0, 1024.0).ceil() as usize).next_power_of_two();
+        // La misma finura en los dos ejes: al menos dos muestras por píxel y 32 en el lado corto, si el largo lo permite.
+        let finura = (32.0 / lados.0.min(lados.1)).max(2.0).min(1024.0 / lados.0.max(lados.1));
+        let lado = |s: f64| ((finura * s).clamp(1.0, 1024.0).ceil() as usize).next_power_of_two();
         let (w, h) = (lado(lados.0), lado(lados.1));
         // De la pantalla a la textura.
         let Some(inv) = invertir(m) else { return };
@@ -682,8 +684,8 @@ impl<'a> Interprete<'a> {
 
 /// Qué copias de `b0..b1`, repetido cada `paso`, pisan `z0..z1`.
 fn copias(z0: f64, z1: f64, b0: f64, b1: f64, paso: f64) -> Range<i64> {
-    // Un roce por el redondeo no cuenta.
-    let nada = 1e-9 * paso;
+    // Un roce por el redondeo no cuenta. Si la copia es enorme, lo que se mide es la zona.
+    let nada = (1e-9 * paso).min(1e-6 * (z1 - z0));
     let a = ((z0 + nada - b1) / paso).floor() as i64 + 1;
     let b = ((z1 - nada - b0) / paso).ceil() as i64;
     a..b.max(a)
