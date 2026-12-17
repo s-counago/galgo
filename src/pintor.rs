@@ -114,9 +114,13 @@ impl Lienzo {
     pub fn a_rgb(px: &[[f32; 4]], sal: &mut [u8]) {
         for (p, s) in px.iter().zip(sal.chunks_exact_mut(3)) {
             let papel = 1.0 - p[3];
-            for i in 0..3 {
-                s[i] = ((p[i] + papel) * 255.0 + 0.5) as u8;
-            }
+            // Acotando antes de convertir, los cuatro van a la vez. Lo que no es un número queda en cero.
+            let q = p.map(|v| {
+                let v = (v + papel) * 255.0 + 0.5;
+                let v = if v > 0.0 { v } else { 0.0 };
+                unsafe { (if v < 255.0 { v } else { 255.0 }).to_int_unchecked::<i32>() }
+            });
+            (0..3).for_each(|i| s[i] = q[i] as u8);
         }
     }
 }

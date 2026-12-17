@@ -568,3 +568,33 @@ fn error_dentro_de_texturas() {
     let d = pdf_con("error_texturas", "0 0 100 100", "", &[&c], "/XObject<</Z 104 0 R/W 103 0 R>>", &o);
     assert!(pintar(&d, 200, Ajustes::default()).is_err());
 }
+
+/// Patrones dentro de patrones, vistos a muchas escalas. De una vez se hacen todos a la vez; a trozos, uno tras otro.
+#[test]
+fn torre_de_patrones() {
+    const NIVELES: usize = 14;
+    // Lo que ocupa en cada celda lo del nivel siguiente: mucho, para que pesen los del fondo, o muy poco.
+    for (caso, dentro) in ["4 4 92 92 re", "30 30 20 20 re", "10 10 3 3 re", "0 0 100 100 re"].into_iter().enumerate() {
+        let o: Vec<Obj> = (0..2 * NIVELES)
+            .map(|i| {
+                let (nivel, v) = (i / 2, i % 2);
+                let color = [["1 0 0", "0 .8 .2"], ["0 0 1", "1 1 0"], [".1 .1 .1", "1 1 1"]][nivel % 3][v];
+                let (mut t, mut r) = (format!("{color} rg 0 0 100 100 re f "), String::new());
+                if nivel + 1 < NIVELES {
+                    r = format!("/Pattern<</A {} 0 R/B {} 0 R>>", 102 + 2 * nivel, 103 + 2 * nivel);
+                    write!(t, "/Pattern cs /A scn {dentro} f /B scn 60 5 10 30 re f").unwrap();
+                }
+                flujo(&format!("/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 100 100]/XStep 100/YStep 100/Matrix[.1 0 0 .1 0 0]/Resources<<{r}>>"), &t)
+            })
+            .collect();
+        for lado in [300.0, 20.0, 0.5, 0.0004] {
+            let t = format!("/Pattern cs /A scn 0 0 {0} {0} re f /B scn 0 0 {1} {1} re f", lado, lado / 2.0);
+            let d = pdf_con("torre", &format!("0 0 {lado} {lado}"), "", &[&t], "/Pattern<</A 100 0 R/B 101 0 R>>", &o);
+            let a = pintar(&d, 150, Ajustes { enorme: u64::MAX, ..Ajustes::default() }).unwrap();
+            let b = pintar(&d, 150, Ajustes { enorme: 0, ..Ajustes::default() }).unwrap();
+            let peor = a.rgb.iter().zip(&b.rgb).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
+            println!("caso {caso}, lado {lado}: {peor}");
+            assert!(peor <= 1, "caso {caso}, lado {lado}: difieren en {peor}");
+        }
+    }
+}

@@ -357,8 +357,13 @@ impl Lectura<'_> {
 impl Lectura<'_> {
     /// Lo mismo que `leer` para una celda que se repite en la fila y no está girada: primero se juntan las filas de la
     /// textura, una sola vez, y luego solo queda leer a lo ancho.
-    fn recta(&self, mut us: [i64; 2], paso: i64, vs: [i64; 2], sal: &mut [[f32; 4]]) {
+    fn recta(&self, us: [i64; 2], paso: i64, vs: [i64; 2], sal: &mut [[f32; 4]]) {
         let t = self.t;
+        // Si una copia ocupa un número entero de píxeles, la fila se repite: se calcula una vez y se copia.
+        let ancho = (t.w as i64) << 32;
+        let copia = (ancho as f64 / paso.unsigned_abs() as f64).round() as usize;
+        let error = (copia as i64).wrapping_mul(paso.abs()).wrapping_sub(ancho).unsigned_abs() as f64 / UNO;
+        let n = if copia > 0 && error * (sal.len() as f64 / copia as f64) < 1.0 / 1024.0 { copia.min(sal.len()) } else { sal.len() };
         let mut junta = vec![[0f32; 4]; t.w + 1];
         for v in vs {
             let b = (v >> 32) as usize;
@@ -370,18 +375,40 @@ impl Lectura<'_> {
             }
         }
         junta[t.w] = junta[0];
-        for s in sal {
-            let mut c = [0f32; 4];
-            for u in &mut us {
-                let a = (*u >> 32) as usize & (t.w - 1);
-                let f = ((*u as u32) >> 1) as i32 as f32 * (1.0 / 2147483648.0);
-                *u = u.wrapping_add(paso);
-                let (p, q) = (&junta[a], &junta[a + 1]);
-                (0..4).for_each(|j| c[j] += p[j] + (q[j] - p[j]) * f);
-            }
-            *s = c;
+        let [mut u0, mut u1] = us;
+        // La máscara deja los índices por debajo de `t.w`, y hay uno más.
+        assert!(t.w.is_power_of_two() && junta.len() == t.w + 1);
+        for s in &mut sal[..n] {
+            *s = unsafe { suma(en_fila(&junta, u0, t.w - 1), en_fila(&junta, u1, t.w - 1)) };
+            (u0, u1) = (u0.wrapping_add(paso), u1.wrapping_add(paso));
+        }
+        let mut hechos = n;
+        while hechos < sal.len() {
+            let k = hechos.min(sal.len() - hechos);
+            sal.copy_within(..k, hechos);
+            hechos += k;
         }
     }
+}
+#[inline(always)]
+fn suma(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]
+}
+/// De `a` a `b` según `f`.
+#[inline(always)]
+fn entre(a: [f32; 4], b: [f32; 4], f: f32) -> [f32; 4] {
+    [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f, a[3] + (b[3] - a[3]) * f]
+}
+/// La fracción de una posición en coma fija.
+#[inline(always)]
+fn fraccion(u: i64) -> f32 {
+    ((u as u32) >> 1) as i32 as f32 * (1.0 / 2147483648.0)
+}
+/// Lee la posición `u` de una fila que se repite y que tiene al menos `mascara + 2` muestras.
+#[inline(always)]
+unsafe fn en_fila(fila: &[[f32; 4]], u: i64, mascara: usize) -> [f32; 4] {
+    let a = (u >> 32) as usize & mascara;
+    entre(*fila.get_unchecked(a), *fila.get_unchecked(a + 1), fraccion(u))
 }
 /// `en_x` y `en_y` tienen que dar índices de dentro para cada posición y la siguiente.
 #[inline(always)]
@@ -392,18 +419,13 @@ unsafe fn leer(t: &Nivel, mut p: [[i64; 2]; 4], paso: [i64; 2], sal: &mut [[f32;
             let [u, v] = *q;
             *q = [u.wrapping_add(paso[0]), v.wrapping_add(paso[1])];
             let (a, b) = (u >> 32, v >> 32);
-            const K: f32 = 1.0 / 2147483648.0;
-            let (fu, fv) = (((u as u32) >> 1) as i32 as f32 * K, ((v as u32) >> 1) as i32 as f32 * K);
+            let (fu, fv) = (fraccion(u), fraccion(v));
             let (a0, a1, b0, b1) = (en_x(a), en_x(a + 1), en_y(b) * t.w, en_y(b + 1) * t.w);
             let en = |i: usize| {
                 debug_assert!(i < t.px.len());
-                t.px.get_unchecked(i)
+                *t.px.get_unchecked(i)
             };
-            let (p0, p1, q0, q1) = (en(b0 + a0), en(b0 + a1), en(b1 + a0), en(b1 + a1));
-            for j in 0..4 {
-                let (x, y) = (p0[j] + (p1[j] - p0[j]) * fu, q0[j] + (q1[j] - q0[j]) * fu);
-                c[j] += x + (y - x) * fv;
-            }
+            c = suma(c, entre(entre(en(b0 + a0), en(b0 + a1), fu), entre(en(b1 + a0), en(b1 + a1), fu), fv));
         }
         *s = c.map(|v| v * 0.25);
     }
