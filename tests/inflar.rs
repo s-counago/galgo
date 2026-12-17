@@ -1,0 +1,131 @@
+//! El descompresor contra zlib-like de referencia: flujos de todo tipo, zonas diminutas y entrada corrupta.
+use galgo::flujo::{descomprimir, Config, Destino, Tabla};
+use std::sync::Mutex;
+
+struct Todo(Mutex<Vec<u8>>);
+impl Destino for Todo {
+    fn recibir(&self, pos: u64, d: &[u16], t: &Tabla) {
+        let mut v = self.0.lock().unwrap();
+        let fin = pos as usize + d.len();
+        if v.len() < fin {
+            v.resize(fin, 0);
+        }
+        for (o, &s) in v[pos as usize..fin].iter_mut().zip(d) {
+            *o = t[s as usize];
+        }
+    }
+}
+
+fn azar(s: &mut u64) -> u64 {
+    *s ^= *s << 13;
+    *s ^= *s >> 7;
+    *s ^= *s << 17;
+    *s
+}
+
+fn datos(clase: u32, n: usize) -> Vec<u8> {
+    let mut s = 0x9E3779B97F4A7C15u64 + clase as u64;
+    let mut v: Vec<u8> = Vec::with_capacity(n);
+    while v.len() < n {
+        match clase {
+            0 => v.push(azar(&mut s) as u8),                                   // incompresible: bloques almacenados
+            1 => v.extend([0u8; 1000]),                                        // una sola racha
+            2 => v.extend(format!("{}.{:04} ", azar(&mut s) % 14400, azar(&mut s) % 10000).bytes()),
+            3 => v.extend([((v.len() >> 12) as u8) + (azar(&mut s) & 3) as u8; 3]), // como el gigapíxel
+            _ => {
+                // mezcla de rachas, ruido y copias lejanas
+                let r = azar(&mut s);
+                let k = (r >> 8) as usize % 3000;
+                match r % 3 {
+                    0 => v.extend((0..k).map(|_| azar(&mut s) as u8)),
+                    1 => v.extend(std::iter::repeat(r as u8).take(k)),
+                    _ if v.len() > 40000 => {
+                        let a = v.len() - 1 - (r >> 20) as usize % 32000;
+                        for i in 0..k {
+                            v.push(v[a + i]);
+                        }
+                    }
+                    _ => v.push(1),
+                }
+            }
+        }
+    }
+    v.truncate(n);
+    v
+}
+
+fn fichero(nombre: &str, z: &[u8]) -> std::fs::File {
+    let p = std::env::temp_dir().join(format!("galgo_{}_{nombre}", std::process::id()));
+    std::fs::write(&p, z).unwrap();
+    std::fs::File::open(p).unwrap()
+}
+
+#[test]
+fn igual_que_el_original() {
+    for clase in 0..5 {
+        for nivel in [0u8, 1, 6, 9] {
+            let d = datos(clase, 3_000_000);
+            let z = miniz_oxide::deflate::compress_to_vec_zlib(&d, nivel);
+            let f = fichero(&format!("{clase}_{nivel}"), &z);
+            for (hilos, zona) in [(1, 1 << 20), (7, 4096), (4, 20_000), (12, 100_000)] {
+                let s = Todo(Mutex::new(Vec::new()));
+                let r = descomprimir(&f, 0, z.len() as u64, Config { hilos, zona, espera: 3 }, &s).unwrap();
+                assert_eq!(r.bytes as usize, d.len(), "clase {clase} nivel {nivel} hilos {hilos} zona {zona}");
+                assert!(*s.0.lock().unwrap() == d, "clase {clase} nivel {nivel} hilos {hilos} zona {zona}");
+            }
+        }
+    }
+}
+
+#[test]
+fn lo_corrupto_no_cuelga() {
+    let z = miniz_oxide::deflate::compress_to_vec_zlib(&datos(4, 400_000), 6);
+    let mut s = 77u64;
+    for i in 0..300 {
+        let mut m = z.clone();
+        if i % 2 == 0 {
+            m.truncate(azar(&mut s) as usize % z.len());
+        }
+        for _ in 0..1 + azar(&mut s) % 4 {
+            if !m.is_empty() {
+                let k = azar(&mut s) as usize % m.len();
+                m[k] ^= 1 << (azar(&mut s) % 8);
+            }
+        }
+        let f = fichero("roto", &m);
+        let s = Todo(Mutex::new(Vec::new()));
+        let _ = descomprimir(&f, 0, m.len() as u64, Config { hilos: 4, zona: 8192, espera: 2 }, &s);
+    }
+}
+
+/// La entrada llega a trozos pequeños: las cabeceras y los símbolos caen en todas las fronteras posibles.
+#[test]
+fn entrada_por_entregas() {
+    use galgo::inflar::*;
+    let d = datos(2, 4_000_000);
+    let z = miniz_oxide::deflate::compress_to_vec_zlib(&d, 1);
+    let mut ent = z.clone();
+    ent.resize(z.len() + RELLENO, 0);
+    for paso in [97usize, 211, 1009] {
+        let mut sal = vec![0u16; VENTANA + d.len() + COLA];
+        let mut inf = Inflador::en(16);
+        let (mut o, mut n) = (VENTANA, 0);
+        loop {
+            n = (n + paso).min(z.len());
+            let reserva = if n + RESERVA <= z.len() { RESERVA } else { n = z.len(); 0 };
+            let p = sal.as_mut_ptr();
+            let r = unsafe {
+                let mut q = p.add(o);
+                let r = inf.decodificar(ent.as_ptr(), n, reserva, &mut q, p.add(VENTANA + d.len()), p, u64::MAX);
+                o = q.offset_from(p) as usize;
+                r
+            };
+            match r {
+                Parada::Entrada if reserva > 0 => continue,
+                Parada::Lleno | Parada::Fin => break,
+                r => panic!("{r:?} con {n} de {} bytes", z.len()),
+            }
+        }
+        assert!(sal[VENTANA..o].iter().zip(&d).all(|(&a, &b)| a == b as u16) && o == VENTANA + d.len());
+    }
+}
