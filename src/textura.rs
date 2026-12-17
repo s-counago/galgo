@@ -1,8 +1,17 @@
 //! Formularios y celdas de patrón dibujados una vez para usarlos muchas.
-use crate::contenido::{Contexto, Estado, Forma, Interprete, Matriz};
+//!
+//! Una textura puede llevar otras dentro. Todas las que necesita una página se reparten entre los hilos por franjas: cada
+//! una empieza en cuanto están las que usa.
+use crate::contenido::{Contexto, Estado, Forma, Interprete, Matriz, Tramo};
 use crate::documento::{Error, Res};
+use crate::hilos::{nucleos, paralelo};
 use crate::pintor::{preparar_todo, Pintor};
-use std::sync::{Arc, OnceLock};
+use crate::pintura::Pintura;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+/// Píxeles por pieza que tiene al menos cada franja de una textura.
+const FRANJA: usize = 1 << 14;
 
 /// Píxeles premultiplicados, por filas.
 struct Nivel {
@@ -32,23 +41,197 @@ impl Textura {
     pub fn sirve(&self, e: &Estado, sin_color: bool) -> bool {
         self.sin_color == sin_color && self.estado.igual(e)
     }
+    /// Su lista de dibujo.
+    fn lista(&self, cx: &Contexto) -> Res<Tramo> {
+        Interprete::de_forma(cx, &self.forma, &self.estado, self.forma.zona(self.paso), self.paso.is_some(), self.sin_color)
+    }
     fn preparar(&self, cx: &Contexto) -> Res<()> {
         let hacer = || -> Res<Vec<Nivel>> {
-            let (w, h) = (self.w, self.h);
-            let cx = cx.de(w, h);
-            let t = Interprete::de_forma(&cx, &self.forma, &self.estado, self.forma.zona(self.paso), self.paso.is_some(), self.sin_color)?;
+            let cx = cx.de(self.w, self.h);
+            let t = self.lista(&cx)?;
             preparar_todo(&t, &cx)?;
-            let mut p = Pintor::nuevo(w, 0, h);
+            let mut p = Pintor::nuevo(self.w, 0, self.h);
             p.pintar(&t, 0..t.piezas.len());
-            let mut v = vec![Nivel { w, h, px: std::mem::take(&mut p.lz.px) }];
-            while let Some(n) = v.last().unwrap().mitad() {
-                v.push(n);
-            }
-            Ok(v)
+            Ok(self.reducir(std::mem::take(&mut p.lz.px)))
         };
         let r = self.niveles.get_or_init(|| hacer().map_err(|e| e.0));
         r.as_ref().map(|_| ()).map_err(|e| Error(e.clone()))
     }
+    /// Todos los niveles a partir del primero.
+    fn reducir(&self, px: Vec<[f32; 4]>) -> Vec<Nivel> {
+        let mut v = vec![Nivel { w: self.w, h: self.h, px }];
+        while let Some(n) = v.last().unwrap().mitad() {
+            v.push(n);
+        }
+        v
+    }
+}
+
+/// Una textura que se está haciendo.
+struct Nodo {
+    tex: Arc<Textura>,
+    t: Arc<Tramo>,
+    /// Texturas de dentro que faltan por hacer, y las que esperan a esta.
+    faltan: usize,
+    esperan: Vec<usize>,
+    /// Filas de cada franja, la primera sin repartir y las ya pintadas.
+    alto: usize,
+    siguiente: usize,
+    partes: Vec<Vec<[f32; 4]>>,
+    pintadas: usize,
+    hecha: bool,
+}
+#[derive(Clone, Copy)]
+enum Tarea {
+    /// Una pintura suelta de la lista.
+    Suelta(usize),
+    Interpretar(usize),
+    /// Las franjas de una textura. Se queda en la cola hasta que se reparten todas.
+    Pintar(usize),
+}
+#[derive(Default)]
+struct Grafo {
+    nodos: Vec<Nodo>,
+    /// Por la dirección de la textura.
+    indice: HashMap<usize, usize>,
+    cola: VecDeque<Tarea>,
+    /// Tareas y texturas sin acabar.
+    vivas: usize,
+    error: Option<Error>,
+}
+impl Grafo {
+    /// El nodo de una textura que aún no está hecha.
+    fn nodo(&mut self, t: &Arc<Textura>) -> Option<usize> {
+        let quien = Arc::as_ptr(t) as usize;
+        if let Some(&i) = self.indice.get(&quien) {
+            return (!self.nodos[i].hecha).then_some(i);
+        }
+        if t.niveles.get().is_some() {
+            return None;
+        }
+        let i = self.nodos.len();
+        self.nodos.push(Nodo { tex: t.clone(), t: Arc::default(), faltan: 0, esperan: Vec::new(), alto: 0, siguiente: 0, partes: Vec::new(), pintadas: 0, hecha: false });
+        self.indice.insert(quien, i);
+        self.cola.push_back(Tarea::Interpretar(i));
+        self.vivas += 1;
+        Some(i)
+    }
+}
+
+/// Prepara unas pinturas, y todo lo que llevan dentro, con todos los núcleos.
+pub fn preparar_juntas(pinturas: &[&Pintura], cx: &Contexto) -> Res<()> {
+    let mut g = Grafo::default();
+    for (i, p) in pinturas.iter().enumerate() {
+        match p {
+            Pintura::Estampa(e) => drop(g.nodo(&e.textura)),
+            _ => {
+                g.cola.push_back(Tarea::Suelta(i));
+                g.vivas += 1;
+            }
+        }
+    }
+    if g.vivas == 0 {
+        return Ok(());
+    }
+    let (g, aviso) = (Mutex::new(g), Condvar::new());
+    paralelo(nucleos(), HashMap::new, |pintores, _| {
+        let mut k = g.lock().unwrap();
+        while k.vivas > 0 && k.error.is_none() {
+            let Some(&tarea) = k.cola.front() else {
+                k = aviso.wait(k).unwrap();
+                continue;
+            };
+            let r = match tarea {
+                Tarea::Suelta(i) => {
+                    k.cola.pop_front();
+                    drop(k);
+                    let r = pinturas[i].preparar(cx);
+                    k = g.lock().unwrap();
+                    k.vivas -= 1;
+                    r
+                }
+                Tarea::Interpretar(i) => {
+                    k.cola.pop_front();
+                    let tex = k.nodos[i].tex.clone();
+                    drop(k);
+                    let r = interpretar(&tex, cx);
+                    k = g.lock().unwrap();
+                    r.map(|(t, hijas)| {
+                        // Con más que pintar, más franjas.
+                        let n = (tex.w * tex.h * t.piezas.len().min(64) / FRANJA).clamp(1, nucleos()).min(tex.h);
+                        let alto = tex.h.div_ceil(n);
+                        for h in &hijas {
+                            if let Some(j) = k.nodo(h) {
+                                k.nodos[j].esperan.push(i);
+                                k.nodos[i].faltan += 1;
+                            }
+                        }
+                        let nodo = &mut k.nodos[i];
+                        (nodo.t, nodo.alto) = (Arc::new(t), alto);
+                        nodo.partes.resize_with(tex.h.div_ceil(alto), Vec::new);
+                        if nodo.faltan == 0 {
+                            k.cola.push_back(Tarea::Pintar(i));
+                        }
+                    })
+                }
+                Tarea::Pintar(i) => {
+                    let nodo = &mut k.nodos[i];
+                    let (tex, t, alto, f) = (nodo.tex.clone(), nodo.t.clone(), nodo.alto, nodo.siguiente);
+                    nodo.siguiente += 1;
+                    if nodo.siguiente == nodo.partes.len() {
+                        k.cola.pop_front();
+                    }
+                    drop(k);
+                    let p = pintores.entry((tex.w, alto)).or_insert_with(|| Pintor::nuevo(tex.w, 0, alto));
+                    p.mover(f * alto, ((f + 1) * alto).min(tex.h));
+                    p.pintar(&t, 0..t.piezas.len());
+                    let px = p.lz.sacar();
+                    k = g.lock().unwrap();
+                    let nodo = &mut k.nodos[i];
+                    nodo.partes[f] = px;
+                    nodo.pintadas += 1;
+                    if nodo.pintadas == nodo.partes.len() {
+                        let partes = std::mem::take(&mut nodo.partes);
+                        nodo.t = Arc::default();
+                        drop(k);
+                        let _ = tex.niveles.set(Ok(tex.reducir(partes.concat())));
+                        k = g.lock().unwrap();
+                        k.nodos[i].hecha = true;
+                        for j in std::mem::take(&mut k.nodos[i].esperan) {
+                            k.nodos[j].faltan -= 1;
+                            if k.nodos[j].faltan == 0 {
+                                k.cola.push_back(Tarea::Pintar(j));
+                            }
+                        }
+                        k.vivas -= 1;
+                    }
+                    Ok(())
+                }
+            };
+            if let Err(e) = r {
+                k.error.get_or_insert(e);
+            }
+            if k.vivas == 0 || k.error.is_some() || !k.cola.is_empty() {
+                aviso.notify_all();
+            }
+        }
+    });
+    let g = g.into_inner().unwrap();
+    g.error.map_or(Ok(()), Err)
+}
+/// La lista de dibujo de una textura, con todo lo que usa preparado menos las texturas.
+fn interpretar(tex: &Textura, cx: &Contexto) -> Res<(Tramo, Vec<Arc<Textura>>)> {
+    let cx = cx.de(tex.w, tex.h);
+    let t = tex.lista(&cx)?;
+    let (mut todas, mut hijas) = (Vec::new(), Vec::new());
+    t.todas(&mut todas);
+    for p in todas {
+        match p {
+            Pintura::Estampa(e) => hijas.push(e.textura.clone()),
+            p => p.preparar(&cx)?,
+        }
+    }
+    Ok((t, hijas))
 }
 impl Nivel {
     fn mitad(&self) -> Option<Nivel> {
@@ -85,38 +268,81 @@ impl Estampa {
         self.textura.preparar(cx)
     }
     /// Cada píxel es la media de cuatro lecturas bilineales, en el nivel en el que mide entre dos y cuatro muestras.
-    pub fn fila(&self, x0: usize, y: usize, sal: &mut [[f32; 4]]) {
-        let Some(Ok(v)) = self.textura.niveles.get() else { return };
+    pub fn lectura(&self) -> Option<Lectura<'_>> {
+        let Some(Ok(v)) = self.textura.niveles.get() else { return None };
         let m = &self.inv;
         let huella = m[0].hypot(m[2]).max(m[1].hypot(m[3]));
         let i = ((huella * 0.5).log2().max(0.0) as usize).min(v.len() - 1);
         let t = &v[i];
         let (kx, ky) = (t.w as f64 / self.textura.w as f64, t.h as f64 / self.textura.h as f64);
-        let (ux, uy, vx, vy) = (m[0] * kx, m[2] * kx, m[1] * ky, m[3] * ky);
-        let (u0, v0) = (m[4] * kx - 0.5, m[5] * ky - 0.5);
-        // Todo en coma fija, con 32 bits de fracción: la parte entera sale de un desplazamiento.
-        const UNO: f64 = 4294967296.0;
-        let repite = self.textura.paso.is_some();
-        let fija = |v: f64, n: usize| {
-            // Repetida, solo cuenta la posición dentro de una copia.
-            let v = if repite { v.rem_euclid(n as f64) } else { v.clamp(-1e9, 1e9) };
-            (v * UNO) as i64
-        };
-        let (x, y) = (x0 as f64, y as f64);
-        let ini = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)]
-            .map(|(dx, dy)| [fija(ux * (x + dx) + uy * (y + dy) + u0, t.w), fija(vx * (x + dx) + vy * (y + dy) + v0, t.h)]);
-        let paso = [(ux * UNO) as i64, (vx * UNO) as i64];
-        if repite {
-            let (mw, mh) = (t.w - 1, t.h - 1);
-            leer(t, ini, paso, sal, |i| i as usize & mw, |j| j as usize & mh);
-        } else {
-            let (mw, mh) = (t.w as i64 - 1, t.h as i64 - 1);
-            leer(t, ini, paso, sal, |i| i.clamp(0, mw) as usize, |j| j.clamp(0, mh) as usize);
-        }
+        let m = [m[0] * kx, m[1] * ky, m[2] * kx, m[3] * ky, m[4] * kx - 0.5, m[5] * ky - 0.5];
+        Some(Lectura { t, m, repite: self.textura.paso.is_some() })
     }
 }
+/// Una estampa lista para leer por filas.
+pub struct Lectura<'a> {
+    t: &'a Nivel,
+    /// De píxeles de la pantalla a los centros de las muestras.
+    m: Matriz,
+    repite: bool,
+}
+/// Todo en coma fija, con 32 bits de fracción: la parte entera sale de un desplazamiento.
+const UNO: f64 = 4294967296.0;
+impl Lectura<'_> {
+    /// Colores premultiplicados.
+    pub fn fila(&self, x0: usize, y: usize, sal: &mut [[f32; 4]]) {
+        let (t, m) = (self.t, &self.m);
+        let (x, y) = (x0 as f64, y as f64);
+        let punto = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)]
+            .map(|(dx, dy)| [m[0] * (x + dx) + m[2] * (y + dy) + m[4], m[1] * (x + dx) + m[3] * (y + dy) + m[5]]);
+        let paso = [(m[0] * UNO) as i64, (m[1] * UNO) as i64];
+        if self.repite {
+            // Repetida, solo cuenta la posición dentro de una copia.
+            let dentro = |v: f64, n: usize| ((v - (v / n as f64).floor() * n as f64) * UNO) as i64;
+            let ini = punto.map(|[u, v]| [dentro(u, t.w), dentro(v, t.h)]);
+            let (mw, mh) = (t.w - 1, t.h - 1);
+            assert!(t.w.is_power_of_two() && t.h.is_power_of_two() && t.px.len() == t.w * t.h);
+            // La máscara deja los índices dentro.
+            unsafe { leer(t, ini, paso, sal, |i| i as usize & mw, |j| j as usize & mh) };
+            return;
+        }
+        let mut ini = punto.map(|p| p.map(|v| (v.clamp(-1e9, 1e9) * UNO) as i64));
+        let (mw, mh) = (t.w as i64 - 1, t.h as i64 - 1);
+        assert!(mw >= 0 && mh >= 0 && t.px.len() == t.w * t.h);
+        // Los píxeles en los que las cuatro lecturas caen enteras dentro. Como todo avanza en línea recta, basta con
+        // mirar el primero y el último.
+        let n = sal.len();
+        let cabe = |k: usize| ini.iter().all(|p| (0..2).all(|e| (0..[mw, mh][e]).contains(&(p[e].wrapping_add(paso[e].wrapping_mul(k as i64)) >> 32))));
+        let (mut a, mut b) = (0, n);
+        while a < n && !cabe(a) {
+            a += 1;
+        }
+        while b > a && !cabe(b - 1) {
+            b -= 1;
+        }
+        let mut hacer = |sal: &mut [[f32; 4]], dentro: bool| {
+            // Los índices están dentro: por el ajuste a los bordes, o porque lo están los de los dos extremos.
+            unsafe {
+                if dentro {
+                    leer(t, ini, paso, sal, |i| i as usize, |j| j as usize)
+                } else {
+                    leer(t, ini, paso, sal, |i| i.clamp(0, mw) as usize, |j| j.clamp(0, mh) as usize)
+                }
+            }
+            for p in &mut ini {
+                (0..2).for_each(|e| p[e] = p[e].wrapping_add(paso[e].wrapping_mul(sal.len() as i64)));
+            }
+        };
+        let (antes, resto) = sal.split_at_mut(a);
+        let (medio, despues) = resto.split_at_mut(b - a);
+        hacer(antes, false);
+        hacer(medio, true);
+        hacer(despues, false);
+    }
+}
+/// `en_x` y `en_y` tienen que dar índices de dentro para cada posición y la siguiente.
 #[inline(always)]
-fn leer(t: &Nivel, mut p: [[i64; 2]; 4], paso: [i64; 2], sal: &mut [[f32; 4]], en_x: impl Fn(i64) -> usize, en_y: impl Fn(i64) -> usize) {
+unsafe fn leer(t: &Nivel, mut p: [[i64; 2]; 4], paso: [i64; 2], sal: &mut [[f32; 4]], en_x: impl Fn(i64) -> usize, en_y: impl Fn(i64) -> usize) {
     for s in sal {
         let mut c = [0f32; 4];
         for q in &mut p {
@@ -126,13 +352,16 @@ fn leer(t: &Nivel, mut p: [[i64; 2]; 4], paso: [i64; 2], sal: &mut [[f32; 4]], e
             const K: f32 = 1.0 / 2147483648.0;
             let (fu, fv) = (((u as u32) >> 1) as i32 as f32 * K, ((v as u32) >> 1) as i32 as f32 * K);
             let (a0, a1, b0, b1) = (en_x(a), en_x(a + 1), en_y(b) * t.w, en_y(b + 1) * t.w);
-            let (p0, p1, q0, q1) = (&t.px[b0 + a0], &t.px[b0 + a1], &t.px[b1 + a0], &t.px[b1 + a1]);
+            let en = |i: usize| {
+                debug_assert!(i < t.px.len());
+                t.px.get_unchecked(i)
+            };
+            let (p0, p1, q0, q1) = (en(b0 + a0), en(b0 + a1), en(b1 + a0), en(b1 + a1));
             for j in 0..4 {
                 let (x, y) = (p0[j] + (p1[j] - p0[j]) * fu, q0[j] + (q1[j] - q0[j]) * fu);
                 c[j] += x + (y - x) * fv;
             }
         }
-        let inv = if c[3] > 0.0 { 1.0 / c[3] } else { 0.0 };
-        *s = [c[0] * inv, c[1] * inv, c[2] * inv, c[3] * 0.25];
+        *s = c.map(|v| v * 0.25);
     }
 }

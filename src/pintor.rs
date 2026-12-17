@@ -7,7 +7,7 @@
 //!   de un píxel se tapan unas a otras: la parte cubierta es 1 - exp(-área), no el área.
 //!
 //! Los dos son sumas, así que un path se puede repartir entre hilos y juntar después.
-use crate::contenido::{es_rectangulo, sub, Caja, Contexto, Contorno, Estilo, Mascara, Modo, Pieza, Recorte, Tipo, Tramo};
+use crate::contenido::{es_rectangulo, sub, Caja, Contexto, Efecto, Estilo, Mascara, Modo, Pieza, Recorte, Tipo, Tramo};
 use crate::documento::Res;
 use crate::pintura::Pintura;
 use std::f32::consts::PI;
@@ -26,12 +26,15 @@ pub struct Lienzo {
     pub px: Vec<[f32; 4]>,
     /// Columnas tocadas de cada fila.
     pub suc: Vec<[u32; 2]>,
+    /// Lo único que hace falta que quede bien, en filas del lienzo: x0, y0, x1, y1.
+    ventana: [usize; 4],
 }
+const TODO: [usize; 4] = [0, 0, usize::MAX, usize::MAX];
 const LIMPIA: [u32; 2] = [u32::MAX, 0];
 
 impl Lienzo {
     pub fn nuevo(w: usize, f0: usize, f1: usize) -> Lienzo {
-        Lienzo { w, f0, px: vec![[0.0; 4]; w * (f1 - f0)], suc: vec![LIMPIA; f1 - f0] }
+        Lienzo { w, f0, px: vec![[0.0; 4]; w * (f1 - f0)], suc: vec![LIMPIA; f1 - f0], ventana: TODO }
     }
     #[inline(always)]
     fn marcar(&mut self, f: usize, x0: usize, x1: usize) {
@@ -51,6 +54,12 @@ impl Lienzo {
             }
         }
         c
+    }
+    /// Todos los píxeles, y deja el lienzo limpio.
+    pub fn sacar(&mut self) -> Vec<[f32; 4]> {
+        let px = self.px[..self.w * self.suc.len()].to_vec();
+        self.limpiar();
+        px
     }
     /// Pone `c` encima.
     pub fn componer(&mut self, c: &Capa) {
@@ -76,6 +85,7 @@ impl Lienzo {
     /// Funde lo tocado en `o`, que queda limpio, con lo que hay. Todo con la opacidad `alfa`, y la de la máscara y la del
     /// recorte, si los hay.
     fn fundir(&mut self, o: &mut Lienzo, modo: Modo, alfa: f32, rec: Option<&Recorte>, mascara: Option<(&Mascara, &Lienzo)>) {
+        let tapa = rec.filter(|r| r.tiene_mascara()).map(|r| r.tapa());
         for f in 0..o.suc.len() {
             let [a, b] = std::mem::replace(&mut o.suc[f], LIMPIA);
             if a >= b {
@@ -83,35 +93,35 @@ impl Lienzo {
             }
             let (mut a, mut b) = (a as usize, b as usize);
             let todo = f * self.w + a..f * self.w + b;
+            let y = f + self.f0;
             if let Some(r) = rec {
-                let y = (f + self.f0) as i32;
-                (a, b) = (a.max(r.caja[0].max(0) as usize), b.min(r.caja[2].max(0) as usize));
-                if y < r.caja[1] || y >= r.caja[3] || a >= b {
-                    o.px[todo].fill([0.0; 4]);
-                    continue;
+                let fuera = (y as i32) < r.caja[1] || y as i32 >= r.caja[3];
+                (a, b) = (a.max(r.caja[0].max(0) as usize), if fuera { a } else { b.min(r.caja[2].max(0) as usize) });
+            }
+            if let Some(t) = tapa {
+                let (x0, x1) = t.limites(y);
+                (a, b) = (a.max(x0), b.min(x1));
+            }
+            if a < b {
+                let fila = f * self.w + a..f * self.w + b;
+                let s = &mut o.px[fila.clone()];
+                if let Some(t) = tapa {
+                    t.bordes(y, a, s, |s, v| *s = s.map(|c| c * v));
                 }
+                atenuar(s, alfa, mascara.map(|(m, l)| (m, &l.px[fila.clone()])));
+                self.marcar(f, a, b);
+                mezclar_fila(modo, &mut self.px[fila], s);
             }
-            let fila = f * self.w + a..f * self.w + b;
-            let s = &mut o.px[fila.clone()];
-            if alfa != 1.0 {
-                s.iter_mut().for_each(|s| *s = s.map(|v| v * alfa));
-            }
-            if let Some(r) = rec.filter(|r| r.tiene_mascara()) {
-                for (i, s) in s.iter_mut().enumerate() {
-                    let k = r.en(a + i, f + self.f0);
-                    *s = s.map(|v| v * k);
-                }
-            }
-            if let Some((m, l)) = mascara {
-                for (s, p) in s.iter_mut().zip(&l.px[fila.clone()]) {
-                    let k = m.valor(p);
-                    *s = s.map(|v| v * k);
-                }
-            }
-            self.marcar(f, a, b);
-            mezclar_fila(modo, &mut self.px[fila], s);
             o.px[todo].fill([0.0; 4]);
         }
+    }
+    /// Caja de lo tocado.
+    fn tocado(&self) -> [usize; 4] {
+        let mut c = VACIA;
+        for (f, &[a, b]) in self.suc.iter().enumerate().filter(|(_, s)| s[0] < s[1]) {
+            c = [c[0].min(a as usize), c[1].min(f), c[2].max(b as usize), f + 1];
+        }
+        c
     }
     /// Lo deja a cero.
     fn limpiar(&mut self) {
@@ -121,6 +131,7 @@ impl Lienzo {
                 self.px[f * self.w + a as usize..f * self.w + b as usize].fill([0.0; 4]);
             }
         }
+        self.ventana = TODO;
     }
     /// Pasa el lienzo entero a bytes RGB y lo deja limpio.
     pub fn acabar(&mut self, sal: &mut [u8]) {
@@ -142,6 +153,17 @@ impl Lienzo {
                 s[i] = ((p[i] + papel) * 255.0 + 0.5) as u8;
             }
         }
+    }
+}
+/// Multiplica unos píxeles por la opacidad `alfa` y la de una máscara suave.
+fn atenuar(s: &mut [[f32; 4]], alfa: f32, mascara: Option<(&Mascara, &[[f32; 4]])>) {
+    if let Some((m, p)) = mascara {
+        for (s, p) in s.iter_mut().zip(p) {
+            let k = alfa * m.valor(p);
+            *s = s.map(|v| v * k);
+        }
+    } else if alfa != 1.0 {
+        s.iter_mut().for_each(|s| *s = s.map(|v| v * alfa));
     }
 }
 fn encima(d: &mut [[f32; 4]], s: &[[f32; 4]]) {
@@ -230,6 +252,9 @@ impl Plano {
 pub struct Acumulado {
     vueltas: Plano,
     fino: Plano,
+    /// Para no pedirlos en cada path: la cobertura y los colores de una fila.
+    cob: Vec<f32>,
+    colores: Vec<[f32; 4]>,
 }
 
 pub struct Pintor {
@@ -237,6 +262,8 @@ pub struct Pintor {
     /// Primera fila y número de filas.
     f0: usize,
     h: usize,
+    /// Filas para las que hay memoria.
+    filas: usize,
     pub lz: Lienzo,
     ac: Acumulado,
     contorno: Vec<[f32; 2]>,
@@ -253,6 +280,7 @@ impl Pintor {
             w,
             f0,
             h: f1 - f0,
+            filas: f1 - f0,
             lz: Lienzo::nuevo(w, f0, f1),
             ac: Acumulado::default(),
             contorno: Vec::new(),
@@ -290,6 +318,14 @@ impl Pintor {
                 self.pieza(t, p, rec);
                 continue;
             }
+            let tenue = p.tipo == Tipo::Trazo && p.pintura == 0 && t.estilos[p.estilo as usize].tono < 1.0;
+            if !tenue && !matches!(p.tipo, Tipo::Grupo | Tipo::Nada | Tipo::Cajas) {
+                self.acumular(t, p.a, p.b, p.tipo, t.estilos.get(p.estilo as usize));
+                let mut ac = std::mem::take(&mut self.ac);
+                self.revelar_pieza(&mut ac, t, p);
+                self.ac = ac;
+                continue;
+            }
             // Se pinta aparte, y se funde de una vez.
             let mut otro = self.limpio();
             std::mem::swap(&mut self.lz, &mut otro);
@@ -305,40 +341,51 @@ impl Pintor {
         }
     }
     fn limpio(&mut self) -> Lienzo {
-        self.limpios.pop().unwrap_or_else(|| Lienzo::nuevo(self.w, self.f0, self.f0 + self.h))
+        self.limpios.pop().unwrap_or_else(|| {
+            let mut l = Lienzo::nuevo(self.w, self.f0, self.f0 + self.filas);
+            l.suc.truncate(self.h);
+            l
+        })
     }
     fn fundir(&mut self, mut otro: Lienzo, t: &Tramo, p: &Pieza, alfa: f32, rec: Option<&Recorte>) {
-        let Some(e) = p.efecto.checked_sub(1).map(|i| &t.efectos[i as usize]) else {
-            self.lz.fundir(&mut otro, Modo::Normal, alfa, rec, None);
-            return self.limpios.push(otro);
-        };
-        if let Some(m) = &e.mascara {
-            if !self.mascara.as_ref().is_some_and(|x| Arc::ptr_eq(&x.0, m)) {
-                if let Some((_, mut l)) = self.mascara.take() {
-                    l.limpiar();
-                    self.limpios.push(l);
-                }
-                let mut l = self.limpio();
-                std::mem::swap(&mut self.lz, &mut l);
-                self.pintar(&m.tramo, 0..m.tramo.piezas.len());
-                std::mem::swap(&mut self.lz, &mut l);
-                self.mascara = Some((m.clone(), l));
-            }
-        }
-        let m = if e.mascara.is_some() { self.mascara.as_ref().map(|(m, l)| (&**m, l)) } else { None };
-        self.lz.fundir(&mut otro, e.modo, alfa, rec, m);
+        let e = p.efecto.checked_sub(1).map(|i| &t.efectos[i as usize]);
+        self.poner_mascara(e, otro.tocado());
+        let m = e.and_then(|e| e.mascara.as_ref()).and(self.mascara.as_ref()).map(|(m, l)| (&**m, l));
+        self.lz.fundir(&mut otro, e.map_or(Modo::Normal, |e| e.modo), alfa, rec, m);
         self.limpios.push(otro);
+    }
+    /// Deja pintada en `self.mascara` la de un efecto, si tiene, al menos en la caja `c`.
+    fn poner_mascara(&mut self, e: Option<&Efecto>, c: [usize; 4]) {
+        let Some(m) = e.and_then(|e| e.mascara.as_ref()) else { return };
+        let mut ventana = c;
+        if let Some((ya, mut l)) = self.mascara.take() {
+            if Arc::ptr_eq(&ya, m) {
+                let v = l.ventana;
+                if c[0] >= v[0] && c[1] >= v[1] && c[2] <= v[2] && c[3] <= v[3] {
+                    self.mascara = Some((ya, l));
+                    return;
+                }
+                // Se usa en más de un sitio: entera.
+                ventana = TODO;
+            }
+            l.limpiar();
+            self.limpios.push(l);
+        }
+        let mut l = self.limpio();
+        l.ventana = ventana;
+        std::mem::swap(&mut self.lz, &mut l);
+        self.pintar(&m.tramo, 0..m.tramo.piezas.len());
+        std::mem::swap(&mut self.lz, &mut l);
+        self.mascara = Some((m.clone(), l));
     }
     /// Pinta lo acumulado de un path como dice `p`, y lo deja a cero.
     pub fn revelar_pieza(&mut self, ac: &mut Acumulado, t: &Tramo, p: &Pieza) {
         let rec = p.recorte.checked_sub(1).map(|i| &*t.recortes[i as usize]);
-        let (tinta, par) = (Tinta::de(t, p), p.tipo == Tipo::RellenoPar);
-        if p.efecto == 0 {
-            return revelar(&mut self.lz, ac, &tinta, par, rec);
-        }
-        let mut otro = self.limpio();
-        revelar(&mut otro, ac, &tinta, par, rec);
-        self.fundir(otro, t, p, 1.0, None);
+        let e = p.efecto.checked_sub(1).map(|i| &t.efectos[i as usize]);
+        let (a, b) = (ac.vueltas.caja, ac.fino.caja);
+        self.poner_mascara(e, [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
+        let m = e.and_then(|e| e.mascara.as_ref()).and(self.mascara.as_ref()).map(|(m, l)| (&**m, l));
+        revelar(&mut self.lz, ac, &Tinta::de(t, p), p.tipo == Tipo::RellenoPar, rec, e.map(|e| (e.modo, m)));
     }
 
     /// Pinta una pieza que no es un grupo, sin mirar su efecto.
@@ -356,7 +403,7 @@ impl Pintor {
                 Tipo::Relleno | Tipo::RellenoPar if p.pintura == 0 && p.b == p.a + 1 && self.menudo(t, p, rec) => {}
                 _ => {
                     self.acumular(t, p.a, p.b, p.tipo, t.estilos.get(p.estilo as usize));
-                    revelar(&mut self.lz, &mut self.ac, &Tinta::de(t, p), p.tipo == Tipo::RellenoPar, rec);
+                    revelar(&mut self.lz, &mut self.ac, &Tinta::de(t, p), p.tipo == Tipo::RellenoPar, rec, None);
                 }
             }
     }
@@ -483,7 +530,7 @@ impl Pintor {
         }
         let paso = self.w + 2;
         if self.ac.fino.v.is_empty() {
-            self.ac.fino.v = vec![0.0; paso * (self.h + 1)];
+            self.ac.fino.v = vec![0.0; paso * (self.filas + 1)];
         }
         let (bx0, bx1) = (x0 + dx * t0, x0 + dx * t1);
         let (by0, by1) = (y0 + dy * t0, y0 + dy * t1);
@@ -577,7 +624,7 @@ impl Pintor {
     #[inline(always)]
     fn preparar_vueltas(&mut self) {
         if self.ac.vueltas.v.is_empty() {
-            self.ac.vueltas.v = vec![0.0; (self.w + 2) * (self.h + 1)];
+            self.ac.vueltas.v = vec![0.0; (self.w + 2) * (self.filas + 1)];
         }
     }
     /// Rectángulo recto, en coordenadas de la franja.
@@ -687,7 +734,7 @@ impl Pintor {
             for i in x0 as usize..(x1.ceil() as usize) {
                 let mut cob = alto * (x1.min((i + 1) as f32) - x0.max(i as f32));
                 if let Some(r) = mascara {
-                    cob *= r.en(i, f + self.f0);
+                    cob *= r.tapa().en(i, f + self.f0);
                 }
                 self.punto(i, f, &color, cob);
             }
@@ -839,7 +886,7 @@ impl Pintor {
         let color = [p.color[0], p.color[1], p.color[2], p.color[3] * e.tono];
         if pluma.minimo * 2.0 < 1.0 {
             self.acumular(t, p.a, p.b, Tipo::Trazo, Some(&e));
-            revelar(&mut self.lz, &mut self.ac, &Tinta { color, pintura: None }, false, rec);
+            revelar(&mut self.lz, &mut self.ac, &Tinta { color, pintura: None }, false, rec, None);
             return;
         }
         let pre = [color[0] * color[3], color[1] * color[3], color[2] * color[3], color[3]];
@@ -875,7 +922,7 @@ impl Pintor {
                 let fila = &mut self.lz.px[f * self.w + i0..f * self.w + i1];
                 match mascara {
                     None => fila.iter_mut().for_each(|d| mezclar(d, &pre, 1.0)),
-                    Some(r) => fila.iter_mut().enumerate().for_each(|(i, d)| mezclar(d, &pre, r.en(i0 + i, f + self.f0))),
+                    Some(r) => fila.iter_mut().enumerate().for_each(|(i, d)| mezclar(d, &pre, r.tapa().en(i0 + i, f + self.f0))),
                 }
             }
         }
@@ -1000,10 +1047,10 @@ fn opacidad(d: f32) -> f32 {
 }
 /// De número medio de vueltas a cobertura.
 #[inline(always)]
-fn cobertura(s: f32, par: bool) -> f32 {
+pub fn cobertura(s: f32, par: bool) -> f32 {
     let s = s.abs();
     if par {
-        let r = s % 2.0;
+        let r = s - 2.0 * (s * 0.5) as i32 as f32;
         if r > 1.0 { 2.0 - r } else { r }
     } else {
         s.min(1.0)
@@ -1114,36 +1161,56 @@ impl Tinta<'_> {
     }
 }
 
-/// Pinta lo acumulado y deja los planos a cero.
-pub fn revelar(lz: &mut Lienzo, ac: &mut Acumulado, tinta: &Tinta, par: bool, rec: Option<&Recorte>) {
+/// Cobertura de una fila a partir de su área con signo, que queda a cero.
+#[inline(always)]
+pub fn integrar(v: &mut [f32], cob: &mut [f32], f: impl Fn(f32) -> f32) {
+    let mut s = 0.0;
+    // Entre borde y borde no cambia: casi siempre es media fila o más.
+    for (v, d) in v.chunks_mut(8).zip(cob.chunks_mut(8)) {
+        if v.iter().all(|v| v.to_bits() == 0) {
+            d.fill(f(s));
+            continue;
+        }
+        for (v, d) in v.iter_mut().zip(d) {
+            s += std::mem::take(v);
+            *d = f(s);
+        }
+    }
+}
+
+/// Pinta lo acumulado y deja los planos a cero. Con un modo de mezcla, y quizá una máscara, lo funde con lo que hay.
+pub fn revelar(lz: &mut Lienzo, ac: &mut Acumulado, tinta: &Tinta, par: bool, rec: Option<&Recorte>, efecto: Option<(Modo, Option<(&Mascara, &Lienzo)>)>) {
     let (a, b) = (ac.vueltas.caja, ac.fino.caja);
     let c = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+    let (hay_v, hay_f) = (!ac.vueltas.vacio(), !ac.fino.vacio());
+    (ac.vueltas.caja, ac.fino.caja) = (VACIA, VACIA);
     if c[0] >= c[2] {
-        (ac.vueltas.caja, ac.fino.caja) = (VACIA, VACIA);
         return;
     }
-    let (hay_v, hay_f) = (!ac.vueltas.vacio(), !ac.fino.vacio());
     let paso = lz.w + 2;
     let c0 = tinta.color;
     let color = [c0[0] * c0[3], c0[1] * c0[3], c0[2] * c0[3], c0[3]];
-    let mut colores = Vec::new();
+    let lector = tinta.pintura.map(|p| p.lector(lz.w, [c0[0], c0[1], c0[2]]));
     let r = rec.map_or([0, 0, i32::MAX, i32::MAX], |r| r.caja);
-    let (rx0, rx1) = ((r[0].max(0) as usize).max(c[0]), (r[2].max(0) as usize).min(c[2]));
-    let mascara = rec.filter(|r| r.tiene_mascara());
+    let v = lz.ventana;
+    let (rx0, rx1) = ((r[0].max(0) as usize).max(c[0]).max(v[0]), (r[2].max(0) as usize).min(c[2]).min(v[2]));
+    let tapa = rec.filter(|r| r.tiene_mascara()).map(|r| r.tapa());
     let n = c[2] - c[0];
-    let mut cob = vec![0f32; n];
+    let (cob, colores) = (&mut ac.cob, &mut ac.colores);
+    cob.resize(n, 0.0);
     for f in c[1]..c[3] {
-        let y = (f + lz.f0) as i32;
-        cob.fill(0.0);
+        let y = f + lz.f0;
+        let cob = &mut cob[..n];
         if hay_v {
             let fila = &mut ac.vueltas.v[f * paso + c[0]..f * paso + c[2] + 2];
-            let mut s = 0.0;
-            for (d, v) in cob.iter_mut().zip(fila.iter()) {
-                s += v;
-                *d = s;
+            if par {
+                integrar(&mut fila[..n], cob, |s| cobertura(s, true));
+            } else {
+                integrar(&mut fila[..n], cob, |s| cobertura(s, false));
             }
-            fila.fill(0.0);
-            cob.iter_mut().for_each(|d| *d = cobertura(*d, par));
+            fila[n..].fill(0.0);
+        } else {
+            cob.fill(0.0);
         }
         if hay_f {
             let fila = &mut ac.fino.v[f * paso + c[0]..f * paso + c[2]];
@@ -1152,87 +1219,51 @@ pub fn revelar(lz: &mut Lienzo, ac: &mut Acumulado, tinta: &Tinta, par: bool, re
             }
             fila.fill(0.0);
         }
-        if y < r[1] || y >= r[3] || rx0 >= rx1 {
+        if (y as i32) < r[1] || y as i32 >= r[3] || f < v[1] || f >= v[3] || rx0 >= rx1 {
             continue;
         }
         let cob = &mut cob[rx0 - c[0]..rx1 - c[0]];
-        if let Some(m) = mascara {
-            cob.iter_mut().enumerate().for_each(|(i, d)| *d *= m.en(rx0 + i, y as usize));
+        if let Some(t) = tapa {
+            t.aplicar(y, rx0, cob);
         }
         // Solo lo que de verdad se toca: en la mayoría de las filas es un trozo.
         let Some(a) = cob.iter().position(|&v| v > NADA) else { continue };
         let b = cob.iter().rposition(|&v| v > NADA).unwrap() + 1;
-        lz.marcar(f, rx0 + a, rx0 + b);
-        let p = f * lz.w + rx0;
-        if let Some(q) = tinta.pintura {
-            colores.resize(b - a, [0f32; 4]);
-            q.fila(lz.w, rx0 + a, y as usize, &c0, &mut colores);
-            for ((d, &v), c) in lz.px[p + a..p + b].iter_mut().zip(&cob[a..b]).zip(&colores) {
-                let o = c[3] * c0[3];
-                mezclar(d, &[c[0] * o, c[1] * o, c[2] * o, o], v);
-            }
+        let cob = &cob[a..b];
+        let x0 = rx0 + a;
+        lz.marcar(f, x0, rx0 + b);
+        let fila = f * lz.w + x0..f * lz.w + rx0 + b;
+        let d = &mut lz.px[fila.clone()];
+        if lector.is_none() && efecto.is_none() {
+            d.iter_mut().zip(cob).for_each(|(d, &v)| mezclar(d, &color, v));
             continue;
         }
-        for (d, &v) in lz.px[p + a..p + b].iter_mut().zip(&cob[a..b]) {
-            if v > NADA {
-                mezclar(d, &color, v);
-            }
+        if colores.len() < b - a {
+            colores.resize(b - a, [0.0; 4]);
         }
-    }
-    (ac.vueltas.caja, ac.fino.caja) = (VACIA, VACIA);
-}
-
-impl Recorte {
-    /// Cobertura en un píxel de dentro de la caja.
-    #[inline(always)]
-    fn en(&self, x: usize, y: usize) -> f32 {
-        let c = self.caja;
-        let m = self.mascara.get_or_init(|| self.calcular());
-        m[(y - c[1] as usize) * (c[2] - c[0]) as usize + (x - c[0] as usize)]
-    }
-    fn calcular(&self) -> Vec<f32> {
-        let c = self.caja;
-        let (w, h) = ((c[2] - c[0]).max(0) as usize, (c[3] - c[1]).max(0) as usize);
-        let mut m = vec![1f32; w * h];
-        if let Some(Contorno { pts, subs, par }) = &self.forma {
-            let paso = w + 2;
-            let mut v = vec![0f32; paso * (h + 1)];
-            let o = [c[0] as f32, c[1] as f32];
-            for i in 0..subs.len() as u32 {
-                let (p, _) = sub(pts, subs, i);
-                let Some(&u) = p.last() else { continue };
-                let mut a = [u[0] - o[0], u[1] - o[1]];
-                for q in p {
-                    let b = [q[0] - o[0], q[1] - o[1]];
-                    if a[1] != b[1] {
-                        arista(&mut v, paso, w as f32, h as f32, a, b);
-                    }
-                    a = b;
+        let s = &mut colores[..b - a];
+        match &lector {
+            Some(l) => {
+                l.fila(x0, y, s);
+                if efecto.is_none() {
+                    d.iter_mut().zip(cob).zip(&*s).for_each(|((d, &v), s)| mezclar(d, s, v * c0[3]));
+                    continue;
                 }
+                s.iter_mut().zip(cob).for_each(|(s, &v)| *s = s.map(|s| s * (v * c0[3])));
             }
-            for f in 0..h {
-                let mut s = 0.0;
-                for i in 0..w {
-                    s += v[f * paso + i];
-                    m[f * w + i] = cobertura(s, *par);
-                }
-            }
+            None => s.iter_mut().zip(cob).for_each(|(s, &v)| *s = color.map(|c| c * v)),
         }
-        if let Some(p) = self.padre.as_ref().filter(|p| p.tiene_mascara()) {
-            for f in 0..h {
-                for i in 0..w {
-                    m[f * w + i] *= Arc::as_ref(p).en(c[0] as usize + i, c[1] as usize + f);
-                }
-            }
+        if let Some((modo, mascara)) = efecto {
+            atenuar(s, 1.0, mascara.map(|(m, l)| (m, &l.px[fila])));
+            mezclar_fila(modo, d, s);
         }
-        m
     }
 }
 
 /// Suma a `v` (filas de `paso` valores) el área con signo que deja a su derecha la arista de `a` a `b`.
 /// Lo que se sale por los lados se proyecta sobre el borde.
 #[inline(always)]
-fn arista(v: &mut [f32], paso: usize, w: f32, h: f32, a: [f32; 2], b: [f32; 2]) {
+pub fn arista(v: &mut [f32], paso: usize, w: f32, h: f32, a: [f32; 2], b: [f32; 2]) {
     if a[0].min(b[0]) >= 0.0 && a[0].max(b[0]) <= w {
         arista_dentro(v, paso, h, a, b);
     } else {

@@ -13,5 +13,6 @@ pub mod objeto;
 pub mod pintor;
 pub mod pintura;
 pub mod postscript;
+pub mod recorte;
 pub mod sombra;
 pub mod textura;

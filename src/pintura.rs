@@ -11,7 +11,7 @@ use crate::flujo::{descomprimir, Config, Destino, Tabla};
 use crate::hilos::paralelo;
 use crate::objeto::{Flujo, Obj};
 use crate::sombra::Degradado;
-use crate::textura::Estampa;
+use crate::textura::{Estampa, Lectura};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Con menos muestras que estas no compensa repartir el trabajo.
@@ -41,16 +41,37 @@ impl Pintura {
             Pintura::Estampa(e) => e.preparar(cx),
         }
     }
-    /// Colores de los píxeles de la fila `y` desde la columna `x0`, sin premultiplicar. `color` es el uniforme de la
-    /// pieza, y `w` el ancho del lienzo.
-    pub fn fila(&self, w: usize, x0: usize, y: usize, color: &[f32; 4], sal: &mut [[f32; 4]]) {
+    /// Para leerla en un lienzo de `w` columnas. `color` es el uniforme de la pieza.
+    pub fn lector(&self, w: usize, color: [f32; 3]) -> Lector<'_> {
         match self {
-            Pintura::Imagen(i) => {
-                sal.fill([color[0], color[1], color[2], 1.0]);
+            Pintura::Imagen(i) => Lector::Imagen(i, color),
+            Pintura::Degradado(d) => Lector::Degradado(d, w),
+            Pintura::Estampa(e) => e.lectura().map_or(Lector::Nada, Lector::Estampa),
+        }
+    }
+}
+/// Da los colores de una pintura, por filas.
+pub enum Lector<'a> {
+    Imagen(&'a Imagen, [f32; 3]),
+    Degradado(&'a Degradado, usize),
+    Estampa(Lectura<'a>),
+    Nada,
+}
+impl Lector<'_> {
+    /// Los de la fila `y` desde la columna `x0`, premultiplicados.
+    #[inline(always)]
+    pub fn fila(&self, x0: usize, y: usize, sal: &mut [[f32; 4]]) {
+        match self {
+            Lector::Imagen(i, c) => {
+                sal.fill([c[0], c[1], c[2], 1.0]);
                 i.fila(x0, y, sal);
+                if i.alfa.is_some() {
+                    sal.iter_mut().for_each(|s| *s = [s[0] * s[3], s[1] * s[3], s[2] * s[3], s[3]]);
+                }
             }
-            Pintura::Degradado(d) => d.fila(w, x0, y, sal),
-            Pintura::Estampa(e) => e.fila(x0, y, sal),
+            Lector::Degradado(d, w) => d.fila(*w, x0, y, sal),
+            Lector::Estampa(e) => e.fila(x0, y, sal),
+            Lector::Nada => sal.fill([0.0; 4]),
         }
     }
 }
@@ -206,7 +227,7 @@ impl Cacho {
     }
 }
 
-enum Lectura {
+enum Lecturas {
     /// Los ejes de la imagen van con los de la pantalla: qué celdas coge cada columna y cada fila.
     Recta { col: Vec<Cacho>, fil: Vec<Cacho> },
     /// De píxeles a celdas, y cuántas lecturas por lado se hacen en cada píxel.
@@ -216,7 +237,7 @@ pub struct Rejilla {
     w: usize,
     h: usize,
     px: Arc<Px>,
-    lectura: Lectura,
+    lectura: Lecturas,
 }
 
 /// Fronteras de celdas en un eje: las de los píxeles, redondeadas.
@@ -276,13 +297,13 @@ impl Rejilla {
                 (cachos_x, cachos_y) = (cachos(&sx, nx, x0, cw), cachos(&sy, ny, y0, ch));
             }
             if recta {
-                return Ok(Some(Rejilla { w: cw, h: ch, px, lectura: Lectura::Recta { col: cachos_x, fil: cachos_y } }));
+                return Ok(Some(Rejilla { w: cw, h: ch, px, lectura: Lecturas::Recta { col: cachos_x, fil: cachos_y } }));
             }
             let px = Arc::new(match &*px {
                 Px::Uno(v) => Px::Uno(girar(v, cw)),
                 Px::Tres(v) => Px::Tres(girar(v, cw)),
             });
-            return Ok(Some(Rejilla { w: ch, h: cw, px, lectura: Lectura::Recta { col: cachos_y, fil: cachos_x } }));
+            return Ok(Some(Rejilla { w: ch, h: cw, px, lectura: Lecturas::Recta { col: cachos_y, fil: cachos_x } }));
         }
         let (px, cw, ch, kx, ky);
         if enorme {
@@ -298,13 +319,13 @@ impl Rejilla {
         let (fx, fy) = (1.0 / kx as f64, 1.0 / ky as f64);
         let inv = [inv[0] * fx, inv[1] * fy, inv[2] * fx, inv[3] * fy, (inv[4] - x0 as f64) * fx, (inv[5] - y0 as f64) * fy];
         let n = (4.0 * (ru * fx).max(rv * fy)).ceil().clamp(3.0, 16.0) as usize;
-        Ok(Some(Rejilla { w: cw, h: ch, px, lectura: Lectura::Libre { inv, n } }))
+        Ok(Some(Rejilla { w: cw, h: ch, px, lectura: Lecturas::Libre { inv, n } }))
     }
 
     /// Media de lo que cae en cada uno de los `n` píxeles desde `x0`. `a` da los valores de una muestra.
     fn leer<T: Copy, const N: usize>(&self, px: &[T], a: impl Fn(T) -> [f32; N], x0: usize, y: usize, n: usize, mut sal: impl FnMut(usize, [f32; N])) {
         match &self.lectura {
-            Lectura::Recta { col, fil } => {
+            Lecturas::Recta { col, fil } => {
                 let f = fil[y];
                 let col = &col[x0..x0 + n];
                 // Primero se juntan las filas, si son varias.
@@ -327,7 +348,7 @@ impl Rejilla {
                     sal(i, s.map(|v| v * c.inv));
                 }
             }
-            Lectura::Libre { inv, n: lado } => {
+            Lecturas::Libre { inv, n: lado } => {
                 let paso = 1.0 / *lado as f64;
                 for i in 0..n {
                     let mut s = [0f32; N];

@@ -6,6 +6,7 @@
 use crate::documento::{error, Documento, Error, Res};
 use crate::fuente::Fuente;
 use crate::objeto::{es_blanco, numero, Dic, Flujo, Obj};
+use crate::recorte::Tapa;
 use crate::pintura::{a_rgb, decode, Imagen, Muestras, Pintura};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
@@ -72,8 +73,8 @@ pub struct Recorte {
     pub caja: [i32; 4],
     pub forma: Option<Contorno>,
     pub padre: Option<Arc<Recorte>>,
-    /// Cobertura dentro de la caja, con la de los padres ya multiplicada. La calcula el primero que la necesita.
-    pub mascara: OnceLock<Vec<f32>>,
+    /// Cobertura dentro de la caja: ver `tapa`.
+    pub mascara: OnceLock<Tapa>,
 }
 pub struct Contorno {
     pub pts: Vec<[f32; 2]>,

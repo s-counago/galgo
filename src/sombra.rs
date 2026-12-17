@@ -137,17 +137,9 @@ impl Sombra {
     /// Colores de una fila de píxeles. Donde no llega, opacidad cero. `inv` lleva de la pantalla al sombreado.
     fn fila(&self, inv: &Matriz, x0: usize, y: usize, sal: &mut [[f32; 4]]) {
         let y = y as f64 + 0.5;
-        let punto = |m: &Matriz, i: usize| {
-            let x = (x0 + i) as f64 + 0.5;
-            (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
-        };
-        let en = |t: &[[f32; 3]], s: f64| {
-            let s = s * (TABLA - 1) as f64;
-            let i = (s as usize).min(TABLA - 2);
-            let f = (s - i as f64) as f32;
-            let (a, b) = (t[i], t[i + 1]);
-            [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f, 1.0]
-        };
+        // Posición en el sombreado del primer píxel.
+        let x = x0 as f64 + 0.5;
+        let (ox, oy) = (inv[0] * x + inv[2] * y + inv[4], inv[1] * x + inv[3] * y + inv[5]);
         match &self.clase {
             Clase::Funcion { .. } => {
                 let mut v = Vec::new();
@@ -157,20 +149,25 @@ impl Sombra {
             Clase::Axial { c, ext, tabla } => {
                 let (dx, dy) = (c[2] - c[0], c[3] - c[1]);
                 let l = dx * dx + dy * dy;
-                for (i, s) in sal.iter_mut().enumerate() {
-                    let p = punto(inv, i);
-                    let t = ((p.0 - c[0]) * dx + (p.1 - c[1]) * dy) / l;
-                    let fuera = t < 0.0 && !ext[0] || t > 1.0 && !ext[1] || t.is_nan();
-                    *s = if fuera { [0.0; 4] } else { en(tabla, t.clamp(0.0, 1.0)) };
-                }
+                // Es lineal: un valor inicial y un paso.
+                let (t0, dt) = (((ox - c[0]) * dx + (oy - c[1]) * dy) / l, (inv[0] * dx + inv[1] * dy) / l);
+                colorear(tabla, ext, sal, |i| t0 + dt * i);
             }
             Clase::Radial { c: [cx0, cy0, r0, cx1, cy1, r1], ext, tabla } => {
-                // El mayor s con radio no negativo cuya circunferencia pasa por el punto.
                 let (dx, dy, dr) = (cx1 - cx0, cy1 - cy0, r1 - r0);
+                let (px, py) = (ox - cx0, oy - cy0);
+                if dx == 0.0 && dy == 0.0 && dr != 0.0 {
+                    // Concéntricas: solo cuenta la distancia al centro.
+                    let k = 1.0 / dr;
+                    return colorear(tabla, ext, sal, |i| {
+                        let (x, y) = (px + inv[0] * i, py + inv[1] * i);
+                        ((x * x + y * y).sqrt() - r0) * k
+                    });
+                }
+                // El mayor s con radio no negativo cuya circunferencia pasa por el punto.
                 let a = dx * dx + dy * dy - dr * dr;
-                for (i, sal) in sal.iter_mut().enumerate() {
-                    let p = punto(inv, i);
-                    let (px, py) = (p.0 - cx0, p.1 - cy0);
+                colorear(tabla, &[true; 2], sal, |i| {
+                    let (px, py) = (px + inv[0] * i, py + inv[1] * i);
                     let (b, q) = (px * dx + py * dy + r0 * dr, px * px + py * py - r0 * r0);
                     let vale = |s: f64| s.is_finite() && r0 + s * dr >= 0.0 && (s >= 0.0 || ext[0]) && (s <= 1.0 || ext[1]);
                     let s = if a.abs() < 1e-12 * (dr * dr) {
@@ -180,13 +177,35 @@ impl Sombra {
                         let (u, v) = ((b + d) / a, (b - d) / a);
                         [u.max(v), u.min(v)]
                     };
-                    *sal = match s.into_iter().find(|&s| vale(s)) {
-                        Some(s) => en(tabla, s.clamp(0.0, 1.0)),
-                        None => [0.0; 4],
-                    };
-                }
+                    s.into_iter().find(|&s| vale(s)).unwrap_or(f64::NAN)
+                });
             }
             Clase::Malla(_) => sal.fill([0.0; 4]),
+        }
+    }
+}
+/// Pinta una fila con los colores de una tabla. `s` da la posición de cada píxel, de 0 a 1, o NaN si no hay color.
+#[inline(always)]
+fn colorear(tabla: &[[f32; 3]], ext: &[bool; 2], sal: &mut [[f32; 4]], s: impl Fn(f64) -> f64) {
+    let tabla: &[[f32; 3]; TABLA] = tabla.try_into().unwrap();
+    const N: usize = 16;
+    const FIN: f64 = (TABLA - 1) as f64;
+    for (k, sal) in sal.chunks_mut(N).enumerate() {
+        // Primero todas las posiciones, que se vectorizan, y luego los colores.
+        let mut v = [0f64; N];
+        for (i, v) in v.iter_mut().enumerate() {
+            *v = s((k * N + i) as f64) * FIN;
+        }
+        for (s, &v) in sal.iter_mut().zip(&v) {
+            if v.is_nan() || v < 0.0 && !ext[0] || v > FIN && !ext[1] {
+                *s = [0.0; 4];
+                continue;
+            }
+            let v = v.clamp(0.0, FIN) as f32;
+            let i = (v as usize).min(TABLA - 2);
+            let f = v - i as f32;
+            let (a, b) = (tabla[i], tabla[i + 1]);
+            *s = [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f, 1.0];
         }
     }
 }
@@ -238,6 +257,7 @@ impl Degradado {
         }
         Ok(())
     }
+    /// Colores premultiplicados.
     pub fn fila(&self, cx_w: usize, x0: usize, y: usize, sal: &mut [[f32; 4]]) {
         if let Some(m) = &self.malla {
             m.fila(x0, y, sal);
@@ -256,14 +276,14 @@ impl Degradado {
                 let m = &self.inv;
                 let (u, v) = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
                 if !(u >= b[0] && u <= b[2] && v >= b[1] && v <= b[3]) {
-                    s[3] = 0.0;
+                    *s = [0.0; 4];
                 }
             }
         }
         if let Some(f) = self.sombra.fondo {
             for s in sal {
-                let a = s[3];
-                *s = [0, 1, 2, 3].map(|i| if i < 3 { f[i] + (s[i] - f[i]) * a } else { 1.0 });
+                let a = 1.0 - s[3];
+                *s = [s[0] + f[0] * a, s[1] + f[1] * a, s[2] + f[2] * a, 1.0];
             }
         }
     }

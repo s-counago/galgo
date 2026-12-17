@@ -108,7 +108,10 @@ impl Malla {
     pub fn fila(&self, x0: usize, y: usize, sal: &mut [[f32; 4]]) {
         let Some(Ok(v)) = self.lista.get() else { return };
         const K: f32 = 1.0 / 255.0;
-        sal.iter_mut().zip(&v[y * self.w + x0..]).for_each(|(s, v)| *s = v.map(|v| v as f32 * K));
+        for (s, v) in sal.iter_mut().zip(&v[y * self.w + x0..]) {
+            let a = v[3] as f32 * K;
+            *s = [v[0] as f32 * (a * K), v[1] as f32 * (a * K), v[2] as f32 * (a * K), a];
+        }
     }
     fn pintar(&self, cx: &Contexto) -> Res<Vec<[u8; 4]>> {
         let Some(d) = self.sombra.malla() else { return Ok(vec![[0; 4]; self.w * self.h]) };

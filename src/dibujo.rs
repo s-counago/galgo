@@ -11,6 +11,7 @@ use crate::hilos::{nucleos, paralelo};
 use crate::objeto::{Flujo, Obj};
 use crate::pintor::{preparar_todo, Acumulado, Capa, Lienzo, Pintor};
 use crate::pintura::Pintura;
+use crate::textura::preparar_juntas;
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
@@ -135,21 +136,14 @@ pub fn dibujar_con(doc: &Documento, p: &Pagina, lado: usize, aj: Ajustes) -> Res
         let mut todas: Vec<&Pintura> = Vec::new();
         t.iter().for_each(|t| t.tramo().todas(&mut todas));
         let pequenas: Vec<&Pintura> = todas.iter().copied().filter(|p| !p.es_grande()).collect();
-        let fallo = Mutex::new(None);
-        paralelo(pequenas.len(), || (), |_, i| {
-            if let Err(e) = pequenas[i].preparar(&o.cx) {
-                fallo.lock().unwrap().get_or_insert(e);
-            }
-        });
-        if let Some(e) = fallo.into_inner().unwrap() {
-            return Err(e);
-        }
+        preparar_juntas(&pequenas, &o.cx)?;
         for p in todas.iter().filter(|p| p.es_grande()) {
             p.preparar(&o.cx)?;
         }
         // Con muy poco que pintar, arrancar los hilos cuesta más.
         let peso: usize = t.iter().map(|t| t.peso()).sum();
-        let n = if peso < 64 && w * h < 1 << 16 { 1 } else { nucleos() * 3 };
+        // Las franjas finas caben en la caché con todas sus capas.
+        let n = if peso < 64 && w * h < 1 << 16 { 1 } else { (nucleos() * 8).min(h.div_ceil(8)) };
         por_franjas(&mut rgb, w, h, n, |filas| Pintor::nuevo(w, 0, filas), |pintor, f0, sal| {
             pintor.mover(f0, f0 + sal.len() / (3 * w));
             for t in &t {
