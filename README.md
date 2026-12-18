@@ -5,8 +5,10 @@ Lector de PDF con motor propio, en Rust y sin dependencias, para [PDF arena](htt
 **Estado:** dibuja los nueve PDFs de la arena: paths, trazos, guiones, recortes, imágenes, sombreados, mallas, patrones,
 transparencia y texto en Helvetica. Si una página usa algo que no conoce, da un error en vez de una imagen incompleta.
 
-- `src/inflar.rs`: núcleo Deflate, con marcadores para la ventana desconocida, y buscador de bloques.
-- `src/flujo.rs`: un solo flujo repartido entre todos los hilos, sin barreras ni lotes.
+- `src/inflar.rs`: núcleo Deflate, con marcadores para la ventana desconocida, y buscador de bloques. Dos literales
+  cortos seguidos salen de una sola consulta a la tabla.
+- `src/flujo.rs`: un solo flujo repartido entre todos los hilos, sin barreras ni lotes. Cada hilo decodifica dos
+  zonas a la vez, entrelazadas, para no esperar a la tabla entre un símbolo y el siguiente.
 - `src/objeto.rs`: objetos PDF y analizador léxico.
 - `src/documento.rs`: xref clásica y comprimida, actualizaciones incrementales, object streams y filtros.
 - `src/arbol.rs`: árbol de páginas, con un índice paralelo para los árboles degenerados.

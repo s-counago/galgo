@@ -79,14 +79,14 @@ fn main() {
                 x.abrir();
                 y.abrir();
                 let (mut cx, mut cy) = (x.carril(), y.carril());
-                let ok = unsafe { decodificar_dos(&mut cx, &mut cy) };
+                let cuales = unsafe { decodificar_dos(&mut cx, &mut cy) };
                 let (ox, oy) = (cx.out, cy.out);
                 x.n = unsafe { ox.offset_from(x.sal.as_ptr()) } as usize - VENTANA;
                 y.n = unsafe { oy.offset_from(y.sal.as_ptr()) } as usize - VENTANA;
-                if !ok || x.z.en_fin_de_bloque(&x.ent) {
+                if cuales & 1 != 0 {
                     x.normal(0);
                 }
-                if !ok || y.z.en_fin_de_bloque(&y.ent) {
+                if cuales & 2 != 0 {
                     y.normal(0);
                 }
             }

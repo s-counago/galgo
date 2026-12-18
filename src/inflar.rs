@@ -21,8 +21,11 @@ const MAX_LIT: usize = 2342;
 const MAX_DIS: usize = 402;
 
 // Entrada: bits 0-7, bits que consume (código y extra); 8-12, longitud del código, o bits de la subtabla;
-// 16-30, literal, base o comienzo de la subtabla. Banderas en 13-15 y 31.
+// 16-29, literal, base o comienzo de la subtabla. Banderas en 13-15, 30 y 31. Un literal no usa las banderas de abajo
+// ni la longitud: en los bits 8-15 puede llevar otro.
 const LITERAL: u32 = 1 << 31;
+/// Un literal con otro detrás, en los bits 8-15, si los dos códigos caben juntos en la tabla primaria.
+const DOBLE: u32 = 1 << 30;
 const RARA: u32 = 1 << 15; // subtabla, fin de bloque o código sin asignar
 const SUBTABLA: u32 = 1 << 14;
 const FIN: u32 = 1 << 13;
@@ -234,6 +237,20 @@ fn construir(tab: &mut [u32], tb: u32, lens: &[u8], tipo: Tipo) -> bool {
             }
         }
     }
+    if tipo == Tipo::Literales {
+        // Con los bits que deja libres un literal corto, el siguiente símbolo a veces está entero: si es otro literal,
+        // salen los dos de una vez. Hacia atrás, para que `j >> l1`, que es menor, aún no esté cambiada.
+        for j in (0..prim).rev() {
+            let e = tab[j];
+            if e & LITERAL != 0 {
+                let l1 = e & 0xFF;
+                let f = tab[j >> l1];
+                if f & LITERAL != 0 && l1 + (f & 0xFF) <= tb {
+                    tab[j] = LITERAL | DOBLE | (e & 0xFF_0000) | (f >> 16 & 0xFF) << 8 | (l1 + (f & 0xFF));
+                }
+            }
+        }
+    }
     true
 }
 
@@ -395,6 +412,15 @@ impl Inflador {
     }
 }
 
+/// Escribe el literal de una entrada de la tabla primaria, o los dos si es doble, y dice dónde sigue. Siempre escribe
+/// dos: si solo hay uno, el segundo se pisa luego.
+#[inline(always)]
+unsafe fn literales<S: Simbolo>(o: *mut S, e: u32) -> *mut S {
+    o.write(S::de((e >> 16) as u8));
+    o.add(1).write(S::de((e >> 8) as u8));
+    o.add(1 + (e >> 30 & 1) as usize)
+}
+
 /// Copia de una distancia corta, donde origen y destino se pisan.
 #[inline(always)]
 unsafe fn copia_corta<S: Simbolo>(mut d: *mut S, dist: usize, fin: *mut S) {
@@ -433,13 +459,11 @@ unsafe fn nucleo<S: Simbolo>(
         z.recargar();
         let mut e = *lit.add((z.b & ((1 << TB_LIT) - 1)) as usize);
         if e & LITERAL != 0 {
-            o.write(S::de((e >> 16) as u8));
-            o = o.add(1);
+            o = literales(o, e);
             z.quitar(e & 0xFF);
             e = *lit.add((z.b & ((1 << TB_LIT) - 1)) as usize);
             if e & LITERAL != 0 {
-                o.write(S::de((e >> 16) as u8));
-                o = o.add(1);
+                o = literales(o, e);
                 z.quitar(e & 0xFF);
                 continue;
             }
@@ -514,8 +538,7 @@ unsafe fn paso<S: Simbolo>(z: &mut Bits, out: &mut *mut S, base: *const S, lit: 
     z.recargar();
     let mut e = *lit.add((z.b & ((1 << TB_LIT) - 1)) as usize);
     if e & LITERAL != 0 {
-        o.write(S::de((e >> 16) as u8));
-        *out = o.add(1);
+        *out = literales(o, e);
         z.quitar(e & 0xFF);
         return false;
     }
@@ -598,37 +621,41 @@ impl<S: Simbolo> Carril<'_, S> {
 
 /// Avanza dos flujos a la vez en el mismo hilo hasta que alguno necesite el camino normal. Cada símbolo depende
 /// del anterior, y un núcleo ancho se pasa casi todo el tiempo esperando: con dos cadenas independientes
-/// entrelazadas aprovecha esos huecos. Devuelve `false` si ya no puede avanzar así.
+/// entrelazadas aprovecha esos huecos. Devuelve cuáles tienen que pasar por el camino normal: 1 el primero, 2 el
+/// segundo; el otro se queda a medias, listo para seguir.
 ///
 /// # Safety
 /// Lo mismo que `Inflador::decodificar`, para cada carril.
-pub unsafe fn decodificar_dos<S: Simbolo>(a: &mut Carril<S>, b: &mut Carril<S>) -> bool {
+pub unsafe fn decodificar_dos<S: Simbolo>(a: &mut Carril<S>, b: &mut Carril<S>) -> u8 {
     if a.z.fase != Fase::Huffman || b.z.fase != Fase::Huffman {
-        return false;
+        return (a.z.fase != Fase::Huffman) as u8 | ((b.z.fase != Fase::Huffman) as u8) << 1;
     }
     let (mut za, mut zb) = (Bits::en(a.ent, a.z.bit), Bits::en(b.ent, b.z.bit));
     let (la, da, lb, db) = (a.z.lit.as_ptr(), a.z.dis.as_ptr(), b.z.lit.as_ptr(), b.z.dis.as_ptr());
-    let mut algo = false;
-    'fuera: loop {
-        let k = a.holgura(&za).min(b.holgura(&zb));
-        if k < 16 {
-            break;
+    let cuales = 'fuera: loop {
+        let (ka, kb) = (a.holgura(&za), b.holgura(&zb));
+        if ka.min(kb) < 16 {
+            break (ka < 16) as u8 | ((kb < 16) as u8) << 1;
         }
-        algo = true;
         let (mut oa, mut ob) = (a.out, b.out);
-        for _ in 0..k {
-            if paso(&mut za, &mut oa, a.base, la, da) || paso(&mut zb, &mut ob, b.base, lb, db) {
-                a.out = oa;
-                b.out = ob;
-                break 'fuera;
-            }
+        for _ in 0..ka.min(kb) {
+            let cual = if paso(&mut za, &mut oa, a.base, la, da) {
+                1
+            } else if paso(&mut zb, &mut ob, b.base, lb, db) {
+                2
+            } else {
+                continue;
+            };
+            a.out = oa;
+            b.out = ob;
+            break 'fuera cual;
         }
         a.out = oa;
         b.out = ob;
-    }
+    };
     a.z.bit = za.posicion(a.ent);
     b.z.bit = zb.posicion(b.ent);
-    algo
+    cuales
 }
 
 /// Lo mismo con un solo flujo.
@@ -723,17 +750,6 @@ pub fn inflar_zlib_en(ent: &[u8], z: &mut Inflador, max: usize, sal: &mut Vec<u8
 }
 
 impl Inflador {
-    /// ¿Lo siguiente es algo que el camino rápido no sabe tratar?
-    pub fn en_fin_de_bloque(&self, ent: &[u8]) -> bool {
-        if self.fase != Fase::Huffman {
-            return true;
-        }
-        let b = unsafe { Bits::en(ent.as_ptr(), self.bit) }.b;
-        let e = self.lit[(b & ((1 << TB_LIT) - 1)) as usize];
-        // Con subtabla puede ser un código largo cualquiera: ante la duda, que lo mire el camino normal.
-        e & RARA != 0
-    }
-
     /// Deja pasar la cabecera de bloque, si toca, para entrar en el camino rápido.
     ///
     /// # Safety
