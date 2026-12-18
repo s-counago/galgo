@@ -153,6 +153,32 @@ impl Funcion {
         (0..n).map(|i| s.iter().map(|c| c[i]).collect()).collect()
     }
 
+    /// Como `evaluar`, con los puntos por lotes que pide a `siguiente` y entrega según acaban, en cualquier orden. Si es un
+    /// programa con bucles, sus carriles pasan de un lote a otro sin esperar.
+    pub fn evaluar_lotes(&self, mut siguiente: impl FnMut() -> Option<(usize, Vec<Vec<f64>>)>, mut entregar: impl FnMut(usize, Vec<Vec<f64>>)) {
+        let Tipo::Programa(p) = &self.tipo else {
+            while let Some((id, ent)) = siguiente() {
+                let mut sal = Vec::new();
+                self.evaluar(&ent, &mut sal);
+                entregar(id, sal);
+            }
+            return;
+        };
+        let recortar_ent = |mut ent: Vec<Vec<f64>>| {
+            ent.iter_mut().zip(&self.dominio).for_each(|(c, &d)| c.iter_mut().for_each(|x| *x = recortar(*x, d)));
+            ent
+        };
+        p.evaluar_lotes(
+            || siguiente().map(|(id, ent)| (id, recortar_ent(ent))),
+            |id, mut sal| {
+                for (c, &r) in sal.iter_mut().zip(&self.rango) {
+                    c.iter_mut().for_each(|v| *v = recortar(*v, r));
+                }
+                entregar(id, sal)
+            },
+        );
+    }
+
     /// `ent` tiene una columna por entrada; en `sal` quedan las de salida, con los mismos valores cada una.
     pub fn evaluar(&self, ent: &[Vec<f64>], sal: &mut Vec<Vec<f64>>) {
         debug_assert_eq!(ent.len(), self.entradas());

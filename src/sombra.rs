@@ -6,6 +6,7 @@ use crate::hilos::{nucleos, paralelo};
 use crate::malla::{Datos, Malla};
 use crate::objeto::Obj;
 use crate::pintura::a_rgb;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Colores de la tabla de una función de una variable.
@@ -110,11 +111,8 @@ impl Sombra {
         let (m, d) = (componer(inv, otra), f.dominio());
         let (mut xs, mut ys, mut quien) = (Vec::new(), Vec::new(), Vec::new());
         for y in filas {
-            let y = y as f64 + 0.5;
             for i in 0..w {
-                let x = i as f64 + 0.5;
-                let (x, y) = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
-                if x >= d[0][0] && x <= d[0][1] && y >= d[1][0] && y <= d[1][1] {
+                if let Some((x, y)) = punto(&m, d, i, y) {
                     xs.push(x);
                     ys.push(y);
                     quien.push(sal.len());
@@ -128,11 +126,41 @@ impl Sombra {
         let mut c = Vec::new();
         f.evaluar(&[xs, ys], &mut c);
         for (k, &i) in quien.iter().enumerate() {
-            let mut v = [0f32; 4];
-            v.iter_mut().zip(&c).for_each(|(v, c)| *v = c[k] as f32);
-            let r = a_rgb(&v[..c.len().min(4)]);
-            sal[i] = [r[0], r[1], r[2], 1.0];
+            sal[i] = opaco(&c, k);
         }
+    }
+    /// Todas las filas de una función, de `w` píxeles y repartidas entre varios hilos que llaman a la vez, cada uno con su
+    /// `fila`. Cada uno coge la fila siguiente de `sig` según la necesita, y en cualquier orden entrega a `fila` las que
+    /// acaba. Las que quedan fuera del dominio no se entregan.
+    fn todas(&self, inv: &Matriz, w: usize, h: usize, sig: &AtomicUsize, mut fila: impl FnMut(usize, &[[f32; 4]])) {
+        let Clase::Funcion { f, inv: otra } = &self.clase else { return };
+        let (m, d) = (componer(inv, otra), f.dominio());
+        let mut v = vec![[0f32; 4]; w];
+        f.evaluar_lotes(
+            || loop {
+                let y = sig.fetch_add(1, Relaxed);
+                if y >= h {
+                    return None;
+                }
+                let (xs, ys): (Vec<f64>, Vec<f64>) = (0..w).filter_map(|i| punto(&m, d, i, y)).unzip();
+                if !xs.is_empty() {
+                    return Some((y, vec![xs, ys]));
+                }
+            },
+            |y, c| {
+                let mut k = 0;
+                for (i, v) in v.iter_mut().enumerate() {
+                    *v = match punto(&m, d, i, y) {
+                        Some(_) => {
+                            k += 1;
+                            opaco(&c, k - 1)
+                        }
+                        None => [0.0; 4],
+                    };
+                }
+                fila(y, &v);
+            },
+        );
     }
     /// Colores de una fila de píxeles. Donde no llega, opacidad cero. `inv` lleva de la pantalla al sombreado.
     fn fila(&self, inv: &Matriz, x0: usize, y: usize, sal: &mut [[f32; 4]]) {
@@ -183,6 +211,20 @@ impl Sombra {
             Clase::Malla(_) => sal.fill([0.0; 4]),
         }
     }
+}
+/// Dónde cae en el dominio de la función el centro del píxel (`i`, `y`), si cae dentro.
+#[inline]
+fn punto(m: &Matriz, d: &[[f64; 2]], i: usize, y: usize) -> Option<(f64, f64)> {
+    let (x, y) = (i as f64 + 0.5, y as f64 + 0.5);
+    let (x, y) = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+    (x >= d[0][0] && x <= d[0][1] && y >= d[1][0] && y <= d[1][1]).then_some((x, y))
+}
+/// El color opaco del punto `k` de las columnas `c`.
+fn opaco(c: &[Vec<f64>], k: usize) -> [f32; 4] {
+    let mut v = [0f32; 4];
+    v.iter_mut().zip(c).for_each(|(v, c)| *v = c[k] as f32);
+    let r = a_rgb(&v[..c.len().min(4)]);
+    [r[0], r[1], r[2], 1.0]
 }
 /// Pinta una fila con los colores de una tabla. `s` da la posición de cada píxel, de 0 a 1, o NaN si no hay color.
 #[inline(always)]
@@ -239,17 +281,15 @@ impl Degradado {
         }
         if self.sombra.es_cara() {
             self.lista.get_or_init(|| {
-                // Lo que cuesta una fila cambia mucho de una a otra: cada tarea lleva unas cuantas salteadas. Y todas a la
-                // vez, para que los puntos largos de unas se calculen junto a los de otras.
-                const FILAS: usize = 32;
+                // Lo que cuesta una fila cambia mucho de una a otra. Cada hilo coge la siguiente cuando le hace falta, y los
+                // puntos largos de unas se calculan junto a los de otras.
                 let mut px = vec![[0u8; 4]; cx.w * cx.h];
                 let partes: Vec<_> = px.chunks_mut(cx.w).map(Mutex::new).collect();
-                let n = (nucleos() * 2).max(cx.h.div_ceil(FILAS));
-                paralelo(n, Vec::new, |v, i| {
-                    self.sombra.filas(&self.inv, cx.w, (i..cx.h).step_by(n), v);
-                    for (y, f) in (i..cx.h).step_by(n).zip(v.chunks(cx.w)) {
+                let sig = AtomicUsize::new(0);
+                paralelo(nucleos(), || (), |_, _| {
+                    self.sombra.todas(&self.inv, cx.w, cx.h, &sig, |y, f| {
                         partes[y].lock().unwrap().iter_mut().zip(f).for_each(|(s, f)| *s = f.map(|v| (v * 255.0 + 0.5) as u8));
-                    }
+                    });
                 });
                 drop(partes);
                 px

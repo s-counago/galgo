@@ -7,8 +7,9 @@
 //! condicional de fuera, y los cortes seguidos que transforman la pila igual se convierten otra vez en un bucle.
 //!
 //! Se evalúa por carriles: cada instrucción, para muchos puntos a la vez. En un bucle, el punto que acaba deja su sitio
-//! al siguiente. Acaba al dar todas las vueltas, al fallar la condición (entonces ya no cambiaría nada) o antes: si su
-//! estado se repite exactamente, las vueltas que quedan se calculan de golpe.
+//! al siguiente, aunque sea de otro lote. Acaba al dar todas las vueltas, al fallar la condición (entonces ya no
+//! cambiaría nada) o antes: si su estado se repite exactamente, las vueltas que quedan se calculan de golpe. Los
+//! contadores no se calculan vuelta a vuelta: salen de las vueltas dadas.
 use crate::documento::{error, Res};
 use crate::objeto::es_blanco;
 use std::collections::HashMap;
@@ -84,8 +85,8 @@ fn calcular(op: Op, a: f64, b: f64, c: f64) -> f64 {
         Redondo => (a + 0.5).floor(),
         Trunca => a.trunc(),
         Raiz => a.sqrt(),
-        Sen => (a * GRADO).sin(),
-        Cos => (a * GRADO).cos(),
+        Sen => seno(a, false),
+        Cos => seno(a, true),
         Atan => {
             let g = a.atan2(b) / GRADO;
             if g < 0.0 { g + 360.0 } else { g }
@@ -111,6 +112,40 @@ fn calcular(op: Op, a: f64, b: f64, c: f64) -> f64 {
         }
         Si => if a != 0.0 { b } else { c },
     }
+}
+/// Seno, o coseno, de `x` grados.
+fn seno(x: f64, coseno: bool) -> f64 {
+    match x.abs() < GRANDE {
+        true => seno_corto(x, coseno),
+        false if x.is_finite() => seno_corto(x % 360.0, coseno), // exacto
+        false => f64::NAN,
+    }
+}
+/// Desde aquí, el seno va aparte.
+const GRANDE: f64 = 1e15;
+/// Seno, o coseno, de `x` grados, si |x| < `GRANDE`. Sin ramas, para que se calcule en varios carriles a la vez.
+///
+/// Las vueltas y los cuadrantes se quitan en grados, sin redondeos, y queda un ángulo de ±45° para los polinomios de
+/// fdlibm (`__kernel_sin` y `__kernel_cos`).
+#[inline(always)]
+fn seno_corto(x: f64, coseno: bool) -> f64 {
+    const GRADO: f64 = std::f64::consts::PI / 180.0;
+    // Sumarlo y restarlo redondea a un entero.
+    const M: f64 = 6755399441055744.0;
+    const S: [f64; 6] = [-1.66666666666666324348e-01, 8.33333333332248946124e-03, -1.98412698298579493134e-04,
+        2.75573137070700676789e-06, -2.50507602534068634195e-08, 1.58969099521155010221e-10];
+    const C: [f64; 6] = [4.16666666666666019037e-02, -1.38888888888741095749e-03, 2.48015872894767294178e-05,
+        -2.75573143513906633035e-07, 2.08757232129817482790e-09, -1.13596475577881948265e-11];
+    let x = if x.abs() < GRANDE { x } else { 0.0 };
+    let r = x - ((x * (1.0 / 360.0) + M) - M) * 360.0;
+    let q = (r * (1.0 / 90.0) + M) - M;
+    let t = (r - q * 90.0) * GRADO;
+    let q = if coseno { q + 1.0 } else { q };
+    let z = t * t;
+    let s = t + t * z * (S[0] + z * (S[1] + z * (S[2] + z * (S[3] + z * (S[4] + z * S[5])))));
+    let c = 1.0 - (0.5 * z - z * z * (C[0] + z * (C[1] + z * (C[2] + z * (C[3] + z * (C[4] + z * C[5]))))));
+    let v = if q.abs() == 1.0 || q.abs() == 3.0 { c } else { s };
+    if q == 2.0 || q == 3.0 || q == -1.0 || q == -2.0 { -v } else { v }
 }
 fn operandos(op: Op) -> usize {
     match op {
@@ -657,6 +692,17 @@ impl Codigo {
             // Los operandos que no se usan apuntan a uno que sí: siempre son filas válidas y distintas del destino.
             let k = operandos(i.op);
             let q = [d, a, if k > 1 { b } else { a }, if k > 2 { c } else { a }];
+            if let Sen | Cos = i.op {
+                let coseno = i.op == Cos;
+                bucle(r, q, n, |a, _, _| seno_corto(a, coseno));
+                // Los muy grandes, y los que no son números, aparte.
+                for l in 0..n {
+                    if !(r[a][l].abs() < GRANDE) {
+                        r[d][l] = seno(r[a][l], coseno);
+                    }
+                }
+                continue;
+            }
             macro_rules! con {
                 ($($o:ident)*) => { match i.op { $($o => bucle(r, q, n, |a, b, c| calcular($o, a, b, c)),)* } };
             }
@@ -688,7 +734,12 @@ impl Codigo {
 /// Un bloque que se repite `vueltas` veces y deja la pila con la misma forma.
 struct Bucle {
     vueltas: u64,
+    /// Altura de la pila.
+    alto: usize,
     codigo: Codigo,
+    /// El mismo código sin los contadores, si se pueden llevar aparte, y lo que avanza cada uno en una vuelta. Entonces
+    /// no se calculan vuelta a vuelta: su valor sale de las vueltas dadas al acabar.
+    aparte: Option<(Codigo, Vec<f64>)>,
     /// Posiciones de la pila que cambian. Sus valores nuevos son las primeras salidas del código, en el mismo orden.
     cambian: Vec<u16>,
     /// Si solo cambian mientras se cumpla una condición común, que es la última salida.
@@ -697,6 +748,8 @@ struct Bucle {
     contadores: Vec<usize>,
     nucleo: Vec<usize>,
 }
+/// Hasta aquí, los enteros de un `f64` son exactos.
+const ENTEROS: f64 = (1u64 << 53) as f64;
 impl Bucle {
     fn nuevo(g: &mut Grafo, ent: &[bool], sal: &[Id], vueltas: u64) -> Res<Bucle> {
         let propia: Vec<Id> = ent.iter().enumerate().map(|(i, &l)| g.ent(i, l)).collect();
@@ -708,61 +761,113 @@ impl Bucle {
         if comun.is_some() {
             nuevos.iter_mut().for_each(|i| *i = nodo(*i).b);
         }
-        let a_paso_fijo = |k: usize| {
+        let mut todas = nuevos.clone();
+        todas.extend(comun);
+        // Lo que suma un contador en cada vuelta.
+        let paso = |k: usize| -> Option<f64> {
             let (n, yo) = (nodo(nuevos[k]), propia[cambian[k] as usize]);
             let otro = if n.a == yo { n.b } else { n.a };
             let suma = n.op == Add && (n.a == yo || n.b == yo) || n.op == Sub && n.a == yo;
-            let mut demas: Vec<Id> = nuevos.iter().enumerate().filter(|x| x.0 != k).map(|x| *x.1).collect();
-            demas.extend(comun);
-            suma && g.valor(otro).is_some_and(|v| v.fract() == 0.0) && !g.depende(&demas, yo)
+            let demas: Vec<Id> = todas.iter().enumerate().filter(|x| x.0 != k).map(|x| *x.1).collect();
+            let v = g.valor(otro).filter(|v| v.fract() == 0.0 && v.abs() < ENTEROS)?;
+            (suma && !g.depende(&demas, yo)).then_some(if n.op == Sub { -v } else { v })
         };
-        let (contadores, nucleo) = (0..cambian.len()).partition(|&k| a_paso_fijo(k));
-        let mut todas = nuevos.clone();
-        todas.extend(comun);
+        let (contadores, nucleo): (Vec<usize>, Vec<usize>) = (0..cambian.len()).partition(|&k| paso(k).is_some());
         let codigo = generar(g, ent.len(), &todas, true)?;
-        Ok(Bucle { vueltas, codigo, cambian, condicion: comun.is_some(), contadores, nucleo })
+        // Sin los contadores: fuera las instrucciones que los calculan, si nada más las usa.
+        let aparte = (!contadores.is_empty()).then(|| {
+            let mut c = Codigo { ins: codigo.ins.clone(), fijos: codigo.fijos.clone(), registros: codigo.registros, sal: codigo.sal.clone() };
+            for &k in &contadores {
+                let demas: Vec<Id> = todas.iter().enumerate().filter(|x| x.0 != k).map(|x| *x.1).collect();
+                // La última que escribe en su registro: los de las salidas no se reutilizan.
+                let d = codigo.sal[k];
+                let j = c.ins.iter().rposition(|i| i.d == d && matches!(i.op, Add | Sub) && i.cadena.is_none())?;
+                if g.depende(&demas, nuevos[k]) {
+                    return None;
+                }
+                c.ins.remove(j);
+            }
+            Some((c, contadores.iter().map(|&k| paso(k).unwrap()).collect()))
+        });
+        let aparte = aparte.flatten();
+        Ok(Bucle { vueltas, alto: ent.len(), codigo, aparte, cambian, condicion: comun.is_some(), contadores, nucleo })
     }
 
-    fn evaluar(&self, pila: &mut [Vec<f64>]) {
+    fn evaluar(&self, o: &mut impl Origen) {
         if self.cambian.is_empty() {
+            while let Some((lote, _)) = o.siguiente() {
+                o.acabado(lote);
+            }
             return;
         }
-        let total = pila[0].len();
+        let n = self.cambian.len();
         let mut r = self.codigo.memoria();
         let mut fila: Vec<u16> = (0..self.codigo.registros as u16).collect();
-        let nuevas = &self.codigo.sal[..self.cambian.len()];
-        let fijas: Vec<u16> = (0..pila.len() as u16).filter(|i| !self.cambian.contains(i)).collect();
-        // De cada carril: qué punto lleva, y en qué vuelta del reloj acaba.
-        let (mut quien, mut fin) = ([0usize; CARRILES], [0u64; CARRILES]);
-        // Estado guardado para detectar ciclos, cuándo se guardó, y cuánto se espera para guardar otro.
-        let mut viejo = vec![[0f64; CARRILES]; self.cambian.len()];
-        let (mut cuando, mut espera) = ([0u64; CARRILES], [0u64; CARRILES]);
-        let (mut reloj, mut sig) = (0u64, 0usize);
-        let mut activos = total.min(CARRILES);
-        // Pone en el carril `l` el punto siguiente. El estado va a los registros `a`.
+        let fijas: Vec<u16> = (0..self.alto as u16).filter(|i| !self.cambian.contains(i)).collect();
+        // Con los contadores aparte, cada uno sigue en su registro con el valor del principio, y lo que sumarle por vuelta.
+        let mut aparte = self.aparte.as_ref();
+        let mut suma: Vec<Option<f64>> = vec![None; n];
+        for (j, &k) in self.contadores.iter().enumerate() {
+            suma[k] = aparte.map(|a| a.1[j]);
+        }
+        let mut codigo = aparte.map_or(&self.codigo, |a| &a.0);
+        let lentas = &self.codigo.sal[..n];
+        // Dónde se calcula el estado nuevo. Un contador aparte no se mueve.
+        let mut nuevas: Vec<u16> = (0..n).map(|k| if suma[k].is_some() { self.cambian[k] } else { lentas[k] }).collect();
+        // De cada carril: qué punto lleva (su lote y su posición), y en qué vuelta del reloj acaba.
+        let (mut quien, mut fin) = ([(0u32, 0u32); CARRILES], [0u64; CARRILES]);
+        // Estado guardado para detectar ciclos, cuándo se guardó, y cuándo se guarda otro.
+        let mut viejo = vec![[0f64; CARRILES]; n];
+        let (mut cuando, mut guardar) = ([0u64; CARRILES], [0u64; CARRILES]);
+        // Si hay algo guardado.
+        let mut guardado = [false; CARRILES];
+        let mut reloj = 0u64;
+        let mut activos = 0;
+        // Si ha llegado un punto con el que un contador no sería exacto: entonces se calculan todos vuelta a vuelta.
+        let mut juntar = false;
+        // Pone en el carril `l` el punto siguiente, si queda alguno. El estado va a los registros `a`.
         macro_rules! cargar {
             ($l:expr, $a:expr) => {{
                 let l = $l;
-                for (&k, &a) in self.cambian.iter().zip($a) {
-                    r[fila[a as usize] as usize][l] = pila[k as usize][sig];
+                match o.siguiente() {
+                    Some((lote, i)) => {
+                        let (p, i) = (o.pila(lote), i as usize);
+                        for ((&k, &a), s) in self.cambian.iter().zip($a).zip(&suma) {
+                            let v = p[k as usize][i];
+                            r[fila[a as usize] as usize][l] = v;
+                            if let Some(s) = s {
+                                juntar |= !(v.fract() == 0.0 && v.abs() + s.abs() * self.vueltas as f64 <= ENTEROS);
+                            }
+                        }
+                        for &k in &fijas {
+                            r[fila[k as usize] as usize][l] = p[k as usize][i];
+                        }
+                        // Los ciclos tardan en aparecer, y la mayoría de los puntos acaba antes: hasta un rato después no se guarda.
+                        (quien[l], fin[l], cuando[l], guardar[l], guardado[l]) = ((lote, i as u32), reloj + self.vueltas, reloj, reloj + 2 * MIRAR, false);
+                        true
+                    }
+                    None => false,
                 }
-                for &k in &fijas {
-                    r[fila[k as usize] as usize][l] = pila[k as usize][sig];
-                }
-                (quien[l], fin[l], cuando[l], espera[l]) = (sig, reloj + self.vueltas, reloj, 0);
-                sig += 1;
             }};
         }
-        // El punto del carril `l` acaba con el estado de `sal`. Su sitio, en `a`, es para otro.
+        // El punto del carril `l` acaba con el estado de `sal`, después de `menos` vueltas menos de las que lleva el reloj.
+        // Su sitio, en `a`, es para otro.
         macro_rules! acabar {
-            ($l:expr, $sal:expr, $a:expr) => {{
+            ($l:expr, $sal:expr, $a:expr, $menos:expr) => {{
                 let l = $l;
-                for (&k, &s) in self.cambian.iter().zip($sal) {
-                    pila[k as usize][quien[l]] = r[fila[s as usize] as usize][l];
+                let (lote, i) = quien[l];
+                let hechas = (self.vueltas - (fin[l] - reloj) - $menos) as f64;
+                let p = o.pila(lote);
+                for ((&k, &s), m) in self.cambian.iter().zip($sal).zip(&suma) {
+                    let v = r[fila[s as usize] as usize][l];
+                    // Sin ninguna vuelta, ni sumar cero: un -0 se quedaría en 0.
+                    p[k as usize][i as usize] = match m {
+                        Some(m) if hechas > 0.0 => v + m * hechas,
+                        _ => v,
+                    };
                 }
-                if sig < total {
-                    cargar!(l, $a);
-                } else {
+                o.acabado(lote);
+                if !cargar!(l, $a) {
                     activos -= 1;
                     let u = activos;
                     for &a in $a.iter().chain(&fijas) {
@@ -770,53 +875,83 @@ impl Bucle {
                         f[l] = f[u];
                     }
                     viejo.iter_mut().for_each(|v| v[l] = v[u]);
-                    (quien[l], fin[l], cuando[l], espera[l]) = (quien[u], fin[u], cuando[u], espera[u]);
+                    (quien[l], fin[l], cuando[l], guardar[l], guardado[l]) = (quien[u], fin[u], cuando[u], guardar[u], guardado[u]);
                 }
             }};
         }
-        for l in 0..activos {
-            cargar!(l, &self.cambian);
+        while activos < CARRILES && cargar!(activos, &self.cambian) {
+            activos += 1;
         }
         let mut primero = self.vueltas; // cuándo puede acabar alguno
         while activos > 0 {
-            self.codigo.correr(&mut r, &fila, activos);
+            if juntar && aparte.is_some() {
+                // Los contadores pasan a calcularse vuelta a vuelta, con lo que llevan hasta ahora.
+                for l in 0..activos {
+                    let hechas = (self.vueltas - (fin[l] - reloj)) as f64;
+                    for (&k, m) in self.cambian.iter().zip(&suma) {
+                        if let (Some(m), true) = (m, hechas > 0.0) {
+                            r[fila[k as usize] as usize][l] += m * hechas;
+                        }
+                    }
+                    // Lo guardado de los contadores no vale.
+                    (guardar[l], guardado[l]) = (reloj, false);
+                }
+                (aparte, codigo) = (None, &self.codigo);
+                suma.fill(None);
+                nuevas.copy_from_slice(lentas);
+            }
+            codigo.correr(&mut r, &fila, activos);
             reloj += 1;
             if self.condicion {
-                let c = fila[*self.codigo.sal.last().unwrap() as usize] as usize;
+                let c = fila[*codigo.sal.last().unwrap() as usize] as usize;
                 // Valen 0 o 1. Con los bits, y no con un producto, se miran varios a la vez.
                 if r[c][..activos].iter().fold(u64::MAX, |a, b| a & b.to_bits()) == 0 {
                     let cond = r[c];
                     // De atrás adelante: el que ocupa un hueco ya está mirado.
                     for l in (0..activos).rev().filter(|&l| cond[l] == 0.0) {
-                        acabar!(l, &self.cambian, nuevas);
+                        acabar!(l, &self.cambian, &nuevas, 1);
                     }
                 }
             }
-            for (&k, &n) in self.cambian.iter().zip(nuevas) {
+            for (&k, &n) in self.cambian.iter().zip(&nuevas) {
                 fila.swap(k as usize, n as usize);
             }
             if reloj >= primero {
                 for l in (0..activos).rev() {
                     if fin[l] <= reloj {
-                        acabar!(l, &self.cambian, &self.cambian);
+                        acabar!(l, &self.cambian, &self.cambian, 0);
                     }
                 }
                 primero = fin[..activos].iter().copied().min().unwrap_or(0);
             }
             if reloj % MIRAR == 0 {
+                // Para todos a la vez, cuáles podrían repetirse. Con `==`, que se calcula de varios en varios: un -0 y un 0
+                // pasarían por iguales, y luego se miran los bits.
+                let mut igual = [true; CARRILES];
+                for &k in &self.nucleo {
+                    let (f, v) = (&r[fila[self.cambian[k] as usize] as usize], &viejo[k]);
+                    for l in 0..CARRILES {
+                        igual[l] &= f[l] == v[l];
+                    }
+                }
                 for l in 0..activos {
+                    if !(igual[l] && guardado[l] || reloj >= guardar[l]) {
+                        continue;
+                    }
                     let ahora = |k: usize| r[fila[self.cambian[k] as usize] as usize][l];
-                    let igual = espera[l] > 0 && self.nucleo.iter().all(|&k| ahora(k).to_bits() == viejo[k][l].to_bits());
-                    if igual {
+                    if guardado[l] && self.nucleo.iter().all(|&k| ahora(k).to_bits() == viejo[k][l].to_bits()) {
                         // Con este periodo todo se repite, salvo los contadores, que avanzan siempre lo mismo.
                         let periodo = reloj - cuando[l];
                         let saltos = (fin[l] - reloj) / periodo;
                         let exacto = |v: f64| v.fract() == 0.0 && v.abs() < 1e15;
                         let final_ = |k: usize| ahora(k) + (ahora(k) - viejo[k][l]) * saltos as f64;
-                        if saltos > 0 && self.contadores.iter().all(|&k| exacto(viejo[k][l]) && exacto(final_(k))) {
-                            let v: Vec<f64> = self.contadores.iter().map(|&k| final_(k)).collect();
-                            for (&k, v) in self.contadores.iter().zip(v) {
-                                r[fila[self.cambian[k] as usize] as usize][l] = v;
+                        // Aparte, los contadores son exactos hasta el final.
+                        if saltos > 0 && (aparte.is_some() || self.contadores.iter().all(|&k| exacto(viejo[k][l]) && exacto(final_(k)))) {
+                            if aparte.is_none() {
+                                let v: Vec<f64> = self.contadores.iter().map(|&k| final_(k)).collect();
+                                for (&k, v) in self.contadores.iter().zip(v) {
+                                    r[fila[self.cambian[k] as usize] as usize][l] = v;
+                                }
                             }
                             fin[l] -= saltos * periodo;
                             primero = primero.min(fin[l].max(reloj + 1));
@@ -824,26 +959,124 @@ impl Bucle {
                                 // Ha caído justo: no queda ninguna vuelta.
                                 primero = reloj;
                             }
-                            espera[l] = u64::MAX / 2;
+                            guardar[l] = u64::MAX;
                         }
-                    } else if reloj - cuando[l] >= espera[l] {
-                        for k in 0..self.cambian.len() {
-                            viejo[k][l] = r[fila[self.cambian[k] as usize] as usize][l];
+                    } else if reloj >= guardar[l] {
+                        for k in 0..n {
+                            viejo[k][l] = ahora(k);
                         }
                         // La espera crece con lo que ya lleva: así el ciclo aparece poco después de empezar, por largo que sea.
                         let lleva = self.vueltas - (fin[l] - reloj);
-                        (cuando[l], espera[l]) = (reloj, (lleva / 4).max(MIRAR));
+                        (cuando[l], guardar[l], guardado[l]) = (reloj, reloj + (lleva / 4).max(MIRAR), true);
                     }
                 }
                 if primero <= reloj {
                     for l in (0..activos).rev() {
                         if fin[l] <= reloj {
-                            acabar!(l, &self.cambian, &self.cambian);
+                            acabar!(l, &self.cambian, &self.cambian, 0);
                         }
                     }
                     primero = fin[..activos].iter().copied().min().unwrap_or(0);
                 }
             }
+        }
+    }
+}
+
+/// De dónde salen los puntos de un bucle, y adónde va lo que calcula: a la pila de su lote.
+trait Origen {
+    /// El punto siguiente: su lote y su posición en él.
+    fn siguiente(&mut self) -> Option<(u32, u32)>;
+    fn pila(&mut self, lote: u32) -> &mut [Vec<f64>];
+    /// Ha acabado un punto del lote.
+    fn acabado(&mut self, lote: u32);
+}
+/// Todos los puntos en una sola pila.
+struct Una<'a> {
+    pila: &'a mut [Vec<f64>],
+    sig: usize,
+}
+impl Origen for Una<'_> {
+    fn siguiente(&mut self) -> Option<(u32, u32)> {
+        self.pila.first().is_some_and(|c| self.sig < c.len()).then(|| {
+            self.sig += 1;
+            (0, self.sig as u32 - 1)
+        })
+    }
+    fn pila(&mut self, _: u32) -> &mut [Vec<f64>] {
+        self.pila
+    }
+    fn acabado(&mut self, _: u32) {}
+}
+
+/// Lotes que entran en el primer bucle de un programa según se van necesitando puntos.
+struct Lotes<'a, S, E> {
+    programa: &'a Programa,
+    /// El paso del bucle.
+    b: usize,
+    vivos: Vec<Option<Vivo>>,
+    /// El lote del que salen los puntos.
+    actual: Option<u32>,
+    siguiente: &'a mut S,
+    entregar: &'a mut E,
+}
+struct Vivo {
+    id: usize,
+    pila: Vec<Vec<f64>>,
+    puntos: usize,
+    cargados: usize,
+    /// Cargados que no han acabado.
+    pendientes: usize,
+}
+impl<S: FnMut() -> Option<(usize, Vec<Vec<f64>>)>, E: FnMut(usize, Vec<Vec<f64>>)> Lotes<'_, S, E> {
+    fn cerrar(&mut self, k: u32) {
+        let mut v = self.vivos[k as usize].take().unwrap();
+        self.programa.seguir(&mut v.pila, self.b + 1);
+        (self.entregar)(v.id, v.pila);
+    }
+}
+impl<S: FnMut() -> Option<(usize, Vec<Vec<f64>>)>, E: FnMut(usize, Vec<Vec<f64>>)> Origen for Lotes<'_, S, E> {
+    fn siguiente(&mut self) -> Option<(u32, u32)> {
+        loop {
+            if let Some(k) = self.actual {
+                let v = self.vivos[k as usize].as_mut().unwrap();
+                if v.cargados < v.puntos {
+                    (v.cargados, v.pendientes) = (v.cargados + 1, v.pendientes + 1);
+                    return Some((k, v.cargados as u32 - 1));
+                }
+                self.actual = None;
+                if v.pendientes == 0 {
+                    self.cerrar(k);
+                }
+            }
+            let (id, mut pila) = (self.siguiente)()?;
+            let puntos = pila.first().map_or(0, |c| c.len());
+            if puntos > 0 {
+                for p in &self.programa.pasos[..self.b] {
+                    let Paso::Recto(c) = p else { unreachable!() };
+                    c.evaluar(&mut pila);
+                }
+            }
+            let v = Vivo { id, pila, puntos, cargados: 0, pendientes: 0 };
+            let k = match self.vivos.iter().position(|v| v.is_none()) {
+                Some(k) => k,
+                None => {
+                    self.vivos.push(None);
+                    self.vivos.len() - 1
+                }
+            };
+            self.vivos[k] = Some(v);
+            self.actual = Some(k as u32);
+        }
+    }
+    fn pila(&mut self, k: u32) -> &mut [Vec<f64>] {
+        &mut self.vivos[k as usize].as_mut().unwrap().pila
+    }
+    fn acabado(&mut self, k: u32) {
+        let v = self.vivos[k as usize].as_mut().unwrap();
+        v.pendientes -= 1;
+        if v.pendientes == 0 && self.actual != Some(k) {
+            self.cerrar(k);
         }
     }
 }
@@ -962,14 +1195,39 @@ impl Programa {
             return;
         }
         let mut pila = ent;
-        for p in &self.pasos {
+        self.seguir(&mut pila, 0);
+        sal.iter_mut().zip(pila).for_each(|(s, p)| *s = p);
+    }
+    /// Como `evaluar`, pero con los puntos por lotes: los pide a `siguiente` según le hacen falta, y entrega cada lote en
+    /// cuanto ha acabado. En el primer bucle, los carriles que se quedan libres pasan al lote siguiente sin esperar a los
+    /// demás: solo se vacían al final.
+    pub fn evaluar_lotes(&self, mut siguiente: impl FnMut() -> Option<(usize, Vec<Vec<f64>>)>, mut entregar: impl FnMut(usize, Vec<Vec<f64>>)) {
+        let Some(b) = self.pasos.iter().position(|p| matches!(p, Paso::Bucle(_))) else {
+            while let Some((id, ent)) = siguiente() {
+                let mut sal = vec![Vec::new(); self.salidas];
+                self.evaluar(ent, &mut sal);
+                entregar(id, sal);
+            }
+            return;
+        };
+        let Paso::Bucle(bucle) = &self.pasos[b] else { unreachable!() };
+        let mut o = Lotes { programa: self, b, vivos: Vec::new(), actual: None, siguiente: &mut siguiente, entregar: &mut entregar };
+        bucle.evaluar(&mut o);
+    }
+    /// Los pasos de `de` en adelante. La pila queda con las salidas.
+    fn seguir(&self, pila: &mut Vec<Vec<f64>>, de: usize) {
+        if pila.first().is_none_or(|c| c.is_empty()) {
+            pila.clear();
+            pila.resize(self.salidas, Vec::new());
+            return;
+        }
+        for p in &self.pasos[de..] {
             match p {
-                Paso::Recto(c) => c.evaluar(&mut pila),
-                Paso::Bucle(b) => b.evaluar(&mut pila),
+                Paso::Recto(c) => c.evaluar(pila),
+                Paso::Bucle(b) => b.evaluar(&mut Una { pila, sig: 0 }),
             }
         }
-        let k = pila.len() - self.salidas;
-        sal.iter_mut().zip(pila.drain(k..)).for_each(|(s, p)| *s = p);
+        pila.drain(..pila.len() - self.salidas);
     }
     #[cfg(test)]
     fn vueltas(&self) -> Vec<u64> {
@@ -1096,5 +1354,67 @@ mod pruebas {
         // Un ciclo exacto de periodo 3 con un contador: las vueltas que quedan se saltan.
         let t = "3 1 roll exch 3 -1 roll 4 1 roll 4 -1 roll 7 add 0 1 lt { 0 pop } if ".repeat(1000);
         comparar(&format!("{{ 5 0 {t} pop }}"), 3, &rejilla(9, 0.0, 9.0));
+    }
+    #[test]
+    fn senos_en_grados() {
+        for i in -40000..40000 {
+            let x = i as f64 * 0.37 + 0.001 * (i % 7) as f64;
+            for coseno in [false, true] {
+                let libm = if coseno { x.to_radians().cos() } else { x.to_radians().sin() };
+                let v = seno(x, coseno);
+                // Lo de libm lleva el redondeo de pasar a radianes, que crece con el ángulo.
+                assert!((v - libm).abs() <= 4e-16 + x.abs() * 3e-18, "{x} {coseno}: {v} y {libm}");
+                assert_eq!(v.to_bits(), seno_corto(x, coseno).to_bits());
+            }
+        }
+        // Exactos en los múltiplos de 90 (con 0 y -0 por iguales).
+        for (x, s, c) in [(0.0f64, 0.0, 1.0), (90.0, 1.0, 0.0), (180.0, 0.0, -1.0), (270.0, -1.0, 0.0), (-90.0, -1.0, 0.0), (720.0, 0.0, 1.0)] {
+            assert_eq!((seno(x, false), seno(x, true)), (s, c));
+        }
+        assert!((seno(30.0, false) - 0.5).abs() < 1.2e-16 && (seno(60.0, true) - 0.5).abs() < 1.2e-16);
+        // Los enormes, por su resto: los múltiplos de 360 son 0.
+        assert_eq!(seno(360.0 * 2f64.powi(60), false), 0.0);
+        assert_eq!(seno(1e300, true), seno(1e300 % 360.0, true));
+        assert!(seno(f64::INFINITY, false).is_nan() && seno(f64::NAN, true).is_nan());
+    }
+    #[test]
+    fn contadores_aparte() {
+        // z = z² + c en la recta, contando desde la segunda entrada. Los primeros puntos empiezan a contar en un entero,
+        // y luego llega uno que no: desde ahí, todos vuelta a vuelta.
+        let t = format!("{{ 0 {} 3 -1 roll pop }}", "dup dup mul 4 lt { dup mul 2 index add exch 1 add exch } if ".repeat(300));
+        let mut p: Vec<(f64, f64)> = (0..400).map(|i| (-2.0 + 2.3 * i as f64 / 400.0, 5.0)).collect();
+        p.extend((0..400).map(|i| (-2.0 + 2.3 * i as f64 / 400.0, 0.25 + i as f64)));
+        let q = comparar(&t, 2, &p);
+        assert!(q.pasos.iter().any(|p| matches!(p, Paso::Bucle(b) if b.aparte.is_some())));
+        // Un contador que no cabe entero en un f64 al final.
+        comparar(&t, 2, &[(-1.0, 9007199254740900.0), (0.1, -3.0)]);
+    }
+    #[test]
+    fn por_lotes() {
+        let t = format!("{{ 0 0 0 {} pop pop 3 1 roll pop pop }}", "2 copy dup mul exch dup mul add 4 lt {2 copy mul 2 mul 3 1 roll dup mul exch dup mul exch sub 4 index add exch 3 index add 3 -1 roll 1 add 3 1 roll} if ".repeat(500));
+        let p = Programa::compilar(t.as_bytes(), 2, 1).unwrap();
+        let puntos = rejilla(50, -2.0, 1.0);
+        let mut todo = vec![vec![]];
+        p.evaluar(vec![puntos.iter().map(|p| p.0).collect(), puntos.iter().map(|p| p.1).collect()], &mut todo);
+        // Lotes de tamaños variados, también vacíos.
+        let mut lotes = Vec::new();
+        let (mut i, mut k) = (0, 0);
+        while i < puntos.len() {
+            let n = [0, 1, 7, 300, 64, 2, 0, 513][k % 8].min(puntos.len() - i);
+            lotes.push((i, n));
+            (i, k) = (i + n, k + 1);
+        }
+        let mut sig = lotes.iter().enumerate();
+        let mut vistos = vec![false; lotes.len()];
+        p.evaluar_lotes(
+            || sig.next().map(|(id, &(i, n))| (id, vec![puntos[i..i + n].iter().map(|p| p.0).collect(), puntos[i..i + n].iter().map(|p| p.1).collect()])),
+            |id, sal| {
+                let (i, n) = lotes[id];
+                assert!(!vistos[id] && sal.len() == 1 && sal[0].len() == n);
+                vistos[id] = true;
+                assert_eq!(sal[0], todo[0][i..i + n]);
+            },
+        );
+        assert!(vistos.iter().all(|&v| v));
     }
 }

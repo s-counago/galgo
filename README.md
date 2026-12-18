@@ -21,7 +21,7 @@ transparencia y texto en Helvetica. Si una página usa algo que no conoce, da un
 - `src/textura.rs`: formularios y celdas guardados ya dibujados, a varios tamaños.
 - `src/sombra.rs` y `src/malla.rs`: sombreados. Los triángulos se pintan según se descomprimen, en cualquier orden.
 - `src/funcion.rs` y `src/postscript.rs`: funciones. Los programas se convierten en un grafo sin pila, se les reconocen los bucles
-  desenrollados y se ejecutan por columnas.
+  desenrollados y se ejecutan por columnas. Cada hilo va cogiendo filas sin vaciar sus carriles entre una y otra.
 - `src/dibujo.rs`: de página a imagen. Lo pequeño se interpreta entero y se pinta; lo enorme, a trozos según se descomprime.
 - `src/franjas.rs`: pinta lo enorme mientras llega. Cada hilo coge una franja de la página y pinta en orden lo que haya.
 - `src/hilos.rs`: los hilos, que se arrancan una vez y se reparten las tareas.
@@ -33,6 +33,7 @@ cargo test --release
 cargo run --release --bin galgo -- FICHERO.pdf 1000 SALIDA 1
 cargo run --release --example paginas -- FICHERO.pdf 1
 cargo run --release --bin banco_gigapixel -- singularidad_gigapixel.pdf [HILOS] [ZONA_KB] [SALIDA.ppm]
+cargo run --release --example ps_banco -- FUNCION.ps X0 X1 Y0 Y1 [LADO]
 ```
 
 En macOS, `banco/arena.sh` compara Galgo con kret-pdf-engine, el mejor rival de la arena, en todas sus pruebas. Lo descarga y
