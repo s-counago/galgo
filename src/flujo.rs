@@ -67,8 +67,7 @@ pub struct Config {
 }
 impl Default for Config {
     fn default() -> Self {
-        let hilos = std::thread::available_parallelism().map_or(1, |n| n.get());
-        Config { hilos, zona: 512 * 1024, espera: 1 }
+        Config { hilos: crate::hilos::nucleos(), zona: 512 * 1024, espera: 1 }
     }
 }
 
