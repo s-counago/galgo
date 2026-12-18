@@ -9,8 +9,9 @@
 //! Se evalúa por carriles: cada instrucción, para muchos puntos a la vez. En un bucle, el punto que acaba deja su sitio
 //! al siguiente, aunque sea de otro lote. Acaba al dar todas las vueltas, al fallar la condición (entonces ya no
 //! cambiaría nada) o antes: si su estado se repite exactamente, las vueltas que quedan se calculan de golpe. Si después
-//! del bucle nadie mira ese estado, basta con que se vea que se acerca a un ciclo. Los contadores no se calculan vuelta
-//! a vuelta: salen de las vueltas dadas.
+//! del bucle nadie mira ese estado, basta con que se vea que se acerca a un ciclo. Los contadores (lo que solo se suma
+//! enteros, aunque sea a veces, sin que nadie lo lea) no son parte del estado: en un ciclo avanzan lo mismo en cada
+//! periodo. Los que avanzan en todas las vueltas no se calculan vuelta a vuelta: salen de las vueltas dadas.
 use crate::documento::{error, Res};
 use crate::objeto::es_blanco;
 use std::collections::HashMap;
@@ -742,14 +743,15 @@ struct Bucle {
     /// Altura de la pila.
     alto: usize,
     codigo: Codigo,
-    /// El mismo código sin los contadores, si se pueden llevar aparte, y lo que avanza cada uno en una vuelta. Entonces
-    /// no se calculan vuelta a vuelta: su valor sale de las vueltas dadas al acabar.
-    aparte: Option<(Codigo, Vec<f64>)>,
+    /// El mismo código sin los contadores que avanzan en cada vuelta, si se pueden llevar aparte, y lo que avanza cada uno.
+    /// Entonces no se calculan vuelta a vuelta: su valor sale de las vueltas dadas al acabar.
+    aparte: Option<(Codigo, Vec<(usize, f64)>)>,
     /// Posiciones de la pila que cambian. Sus valores nuevos son las primeras salidas del código, en el mismo orden.
     cambian: Vec<u16>,
     /// Si solo cambian mientras se cumpla una condición común, que es la última salida.
     condicion: bool,
-    /// De `cambian`, las que avanzan a paso fijo sin que nadie las lea, y las demás.
+    /// De `cambian`, las que solo se suman enteros, aunque sea a veces, sin que nadie las lea; y las demás. En un ciclo
+    /// de las demás, un contador avanza lo mismo en cada periodo.
     contadores: Vec<usize>,
     nucleo: Vec<usize>,
     /// Si lo que deja el bucle en las posiciones del núcleo no llega a las salidas: entonces vale con acercarse a un ciclo.
@@ -757,6 +759,26 @@ struct Bucle {
 }
 /// Hasta aquí, los enteros de un `f64` son exactos.
 const ENTEROS: f64 = (1u64 << 53) as f64;
+/// Si `e` es `yo` más enteros que no dependen de él, aunque cuáles se sumen dependa de condiciones: entonces, sea cual sea
+/// su valor, el que lleva se suma sin redondeos mientras siga siendo entero.
+fn suma_entera(g: &Grafo, e: Id, yo: Id, visto: &mut HashMap<Id, bool>) -> bool {
+    if e == yo {
+        return true;
+    }
+    if let Some(&v) = visto.get(&e) {
+        return v;
+    }
+    let n = g.v[e as usize];
+    let entero = |i: Id| g.valor(i).is_some_and(|v| v.fract() == 0.0 && v.abs() < ENTEROS);
+    let v = match n.op {
+        Add => entero(n.b) && suma_entera(g, n.a, yo, visto) || entero(n.a) && suma_entera(g, n.b, yo, visto),
+        Sub => entero(n.b) && suma_entera(g, n.a, yo, visto),
+        Si => !g.depende(&[n.a], yo) && suma_entera(g, n.b, yo, visto) && suma_entera(g, n.c, yo, visto),
+        _ => false,
+    };
+    visto.insert(e, v);
+    v
+}
 impl Bucle {
     fn nuevo(g: &mut Grafo, ent: &[bool], sal: &[Id], vueltas: u64) -> Res<Bucle> {
         let propia: Vec<Id> = ent.iter().enumerate().map(|(i, &l)| g.ent(i, l)).collect();
@@ -779,12 +801,17 @@ impl Bucle {
             let v = g.valor(otro).filter(|v| v.fract() == 0.0 && v.abs() < ENTEROS)?;
             (suma && !g.depende(&demas, yo)).then_some(if n.op == Sub { -v } else { v })
         };
-        let (contadores, nucleo): (Vec<usize>, Vec<usize>) = (0..cambian.len()).partition(|&k| paso(k).is_some());
+        let contador = |k: usize| {
+            let (yo, demas) = (propia[cambian[k] as usize], todas.iter().enumerate().filter(|x| x.0 != k).map(|x| *x.1).collect::<Vec<Id>>());
+            !g.depende(&demas, yo) && suma_entera(g, nuevos[k], yo, &mut HashMap::new())
+        };
+        let (contadores, nucleo): (Vec<usize>, Vec<usize>) = (0..cambian.len()).partition(|&k| contador(k));
+        let fijos: Vec<usize> = contadores.iter().copied().filter(|&k| paso(k).is_some()).collect();
         let codigo = generar(g, ent.len(), &todas, true)?;
-        // Sin los contadores: fuera las instrucciones que los calculan, si nada más las usa.
-        let aparte = (!contadores.is_empty()).then(|| {
+        // Sin los que avanzan en cada vuelta: fuera las instrucciones que los calculan, si nada más las usa.
+        let aparte = (!fijos.is_empty()).then(|| {
             let mut c = Codigo { ins: codigo.ins.clone(), fijos: codigo.fijos.clone(), registros: codigo.registros, sal: codigo.sal.clone() };
-            for &k in &contadores {
+            for &k in &fijos {
                 let demas: Vec<Id> = todas.iter().enumerate().filter(|x| x.0 != k).map(|x| *x.1).collect();
                 // La última que escribe en su registro: los de las salidas no se reutilizan.
                 let d = codigo.sal[k];
@@ -794,7 +821,7 @@ impl Bucle {
                 }
                 c.ins.remove(j);
             }
-            Some((c, contadores.iter().map(|&k| paso(k).unwrap()).collect()))
+            Some((c, fijos.iter().map(|&k| (k, paso(k).unwrap())).collect()))
         });
         Ok(Bucle { vueltas, alto: ent.len(), codigo, aparte: aparte.flatten(), cambian, condicion: comun.is_some(), contadores, nucleo, tolerante: false })
     }
@@ -813,8 +840,8 @@ impl Bucle {
         // Con los contadores aparte, cada uno sigue en su registro con el valor del principio, y lo que sumarle por vuelta.
         let mut aparte = self.aparte.as_ref();
         let mut suma: Vec<Option<f64>> = vec![None; n];
-        for (j, &k) in self.contadores.iter().enumerate() {
-            suma[k] = aparte.map(|a| a.1[j]);
+        for &(k, s) in aparte.map_or(&[][..], |a| &a.1) {
+            suma[k] = Some(s);
         }
         let mut codigo = aparte.map_or(&self.codigo, |a| &a.0);
         let lentas = &self.codigo.sal[..n];
@@ -964,13 +991,12 @@ impl Bucle {
                         let saltos = (fin[l] - reloj) / periodo;
                         let exacto = |v: f64| v.fract() == 0.0 && v.abs() < 1e15;
                         let final_ = |k: usize| ahora(k) + (ahora(k) - viejo[k][l]) * saltos as f64;
-                        // Aparte, los contadores son exactos hasta el final.
-                        if saltos > 0 && (aparte.is_some() || self.contadores.iter().all(|&k| exacto(viejo[k][l]) && exacto(final_(k)))) {
-                            if aparte.is_none() {
-                                let v: Vec<f64> = self.contadores.iter().map(|&k| final_(k)).collect();
-                                for (&k, v) in self.contadores.iter().zip(v) {
-                                    r[fila[self.cambian[k] as usize] as usize][l] = v;
-                                }
+                        // Aparte, los contadores son exactos hasta el final. Los demás, si son enteros.
+                        let sueltos = || self.contadores.iter().copied().filter(|&k| suma[k].is_none());
+                        if saltos > 0 && sueltos().all(|k| exacto(viejo[k][l]) && exacto(final_(k))) {
+                            let v: Vec<f64> = sueltos().map(final_).collect();
+                            for (k, v) in sueltos().zip(v) {
+                                r[fila[self.cambian[k] as usize] as usize][l] = v;
                             }
                             fin[l] -= saltos * periodo;
                             primero = primero.min(fin[l].max(reloj + 1));
@@ -1436,6 +1462,25 @@ mod pruebas {
         assert!(q.pasos.iter().any(|p| matches!(p, Paso::Bucle(b) if b.aparte.is_some())));
         // Un contador que no cabe entero en un f64 al final.
         comparar(&t, 2, &[(-1.0, 9007199254740900.0), (0.1, -3.0)]);
+    }
+    #[test]
+    fn contadores_a_veces() {
+        let contador = |p: &Programa| p.pasos.iter().any(|p| matches!(p, Paso::Bucle(b) if !b.contadores.is_empty() && b.aparte.is_none()));
+        // z = z² + c contando, y detrás otro condicional que también cambia z: el contador solo avanza a veces.
+        let m = "2 copy dup mul exch dup mul add 4 lt {2 copy mul 2 mul 3 1 roll dup mul exch dup mul exch sub 4 index add exch 3 index add 3 -1 roll 1 add 3 1 roll} if ";
+        let trampa = "2 copy 900 mul sin exch 700 mul sin mul 0.97 gt { exch pop 100 exch } if ";
+        let mut p = rejilla(14, -2.0, 1.0);
+        p.extend([(-0.75, 0.01), (0.2501, 0.0), (-1.25, 0.001), (0.25, 0.0), (-0.1225, 0.7448), (-0.1, 0.1), (0.3, 0.0)]);
+        let q = comparar(&format!("{{ 0 0 0 {} pop pop 3 1 roll pop pop }}", (m.to_string() + trampa).repeat(1500)), 1, &p);
+        assert!(contador(&q) && q.pasos.iter().any(|p| matches!(p, Paso::Bucle(b) if b.tolerante)));
+        // Un ciclo de periodo 2 en el que el contador sube en una vuelta y baja en la otra. Si no empieza entero, vuelta a vuelta.
+        let t = format!("{{ {} exch pop }}", "exch neg exch 1 index 0 gt { 1 add } { 2 sub } ifelse ".repeat(1001));
+        let mut p = rejilla(9, -4.0, 4.0);
+        p.extend([(1.0, 9007199254740000.0), (0.0, 3.0), (-0.0, 3.0)]);
+        assert!(contador(&comparar(&t, 1, &p)));
+        // Lo que se suma no es entero: no es un contador.
+        let t = format!("{{ {} exch pop }}", "exch neg exch 1 index 0 gt { 0.1 add } if ".repeat(500));
+        assert!(!contador(&comparar(&t, 1, &rejilla(9, -4.0, 4.0))));
     }
     #[test]
     fn casi_ciclos() {

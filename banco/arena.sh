@@ -6,12 +6,12 @@ set -e
 cd "$(dirname "$0")/.."
 semilla=${1:-860008013}
 [ $# -gt 0 ] && shift
-monstruos=${*:-fractal gigapixel abismo malla infinito infinito:982335 infinito:999999 babel babel:2 oraculo guiones ovillo}
+monstruos=${*:-fractal gigapixel abismo malla infinito infinito:982335 infinito:999999 babel babel:2 oraculo firmamento guiones ovillo}
 t=target/duelo
 mkdir -p $t/out
 [ -d $t/arena ] || git clone -q https://github.com/devruso-php-caca/pdf-arena $t/arena
 git -C $t/arena fetch -q origin
-git -C $t/arena checkout -q 62d975a
+git -C $t/arena checkout -q 8d0a9bb
 # kret-pdf-engine, con su adaptador y la versión que fija la arena.
 if [ ! -x $t/kret/kret-pdf-engine ]; then
     cmake -S $t/arena/medir/adaptadores/kret-pdf-engine -B $t/kret -DCMAKE_BUILD_TYPE=Release \

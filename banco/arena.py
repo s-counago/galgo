@@ -12,6 +12,7 @@ import numpy as np
 t, monstruos = sys.argv[1], sys.argv[2:]
 LECTORES = {'galgo': 'target/release/galgo', 'kret': f'{t}/kret/kret-pdf-engine'}
 VECES = 7
+LENTO = 10
 
 
 def ppm(ruta):
@@ -50,6 +51,9 @@ for m in monstruos:
     for _ in range(VECES):
         open(pdf, 'rb').read()  # en caché, para los dos igual
         for x in LECTORES:
+            # Lo que tarda más de LENTO, una vez basta.
+            if datos[x] and datos[x][0][1] > LENTO:
+                continue
             r, error = medir(x, pdf, f'{t}/{x}_{m}', n)
             if error:
                 print(f'  {x}: {error}')
