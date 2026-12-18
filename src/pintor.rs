@@ -701,14 +701,16 @@ impl Pintor {
             self.punto(ix, iy, &color, cobertura(s * 0.5, par));
             return true;
         }
-        let mut v = [0f32; (LADO + 2) * (LADO + 1)];
         let paso = w + 2;
+        // Casi todas son de 2 × 2 píxeles como mucho: entonces no se pone a cero la tabla entera.
+        let (mut chica, mut grande) = ([0f32; 8], None);
+        let v = if w <= 2 && h <= 2 { &mut chica[..] } else { grande.insert([0f32; (LADO + 2) * LADO]) };
         let mut a = pts[pts.len() - 1];
         a = [a[0] - x0, a[1] - y0];
         for &b in pts {
             let b = [b[0] - x0, b[1] - y0];
             if a[1] != b[1] {
-                arista(&mut v, paso, w as f32, h as f32, a, b);
+                arista(v, paso, w as f32, h as f32, a, b);
             }
             a = b;
         }
