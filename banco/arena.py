@@ -1,4 +1,4 @@
-"""Mide por turnos los dos adaptadores y compara lo que pintan. Lo llama banco/arena.sh."""
+"""Mide por turnos los adaptadores y compara lo que pintan con lo de Galgo. Lo llama banco/arena.sh."""
 import json
 import os
 import statistics
@@ -10,7 +10,7 @@ import zlib
 import numpy as np
 
 t, monstruos = sys.argv[1], sys.argv[2:]
-LECTORES = {'galgo': 'target/release/galgo', 'quijote': f'{t}/quijote_completo'}
+LECTORES = {'galgo': 'target/release/galgo', 'kret': f'{t}/kret/kret-pdf-engine'}
 VECES = 7
 
 
@@ -60,9 +60,16 @@ for m in monstruos:
             p = sorted(v[1] for v in d)
             print(f'  {x:8} abrir {statistics.median(v[0] for v in d) * 1e3:7.2f} ms  página {statistics.median(p) * 1e3:8.1f} ms '
                   f'({p[0] * 1e3:.1f} a {p[-1] * 1e3:.1f})  memoria {max(v[2] for v in d):.0f} MB')
-    if all(datos.values()):
-        a, b = (ppm(f'{t}/{x}_{m}_p{n}.ppm') for x in LECTORES)
+    if datos['galgo']:
+        a = ppm(f'{t}/galgo_{m}_p{n}.ppm')
         os.makedirs(f'{t}/png', exist_ok=True)
         png(a, f'{t}/png/{m}_{n}_galgo.png')
-        png(b, f'{t}/png/{m}_{n}_quijote.png')
-        print(f'  color medio {a.mean((0, 1)).round(2)} y {b.mean((0, 1)).round(2)}, diferencia media {abs(a - b).mean():.3f}', flush=True)
+        for x in LECTORES:
+            if x != 'galgo' and datos[x]:
+                b = ppm(f'{t}/{x}_{m}_p{n}.ppm')
+                png(b, f'{t}/png/{m}_{n}_{x}.png')
+                if a.shape == b.shape:
+                    print(f'  {x}: color medio {a.mean((0, 1)).round(2)} y {b.mean((0, 1)).round(2)}, diferencia media {abs(a - b).mean():.3f}')
+                else:
+                    print(f'  {x}: tamaño {b.shape[1]} × {b.shape[0]} y el de Galgo {a.shape[1]} × {a.shape[0]}')
+        sys.stdout.flush()

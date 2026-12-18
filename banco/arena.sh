@@ -1,7 +1,7 @@
 #!/bin/sh
-# Galgo contra Quijote completo (con MuPDF) en las páginas de la arena. Necesita macOS, python3 y numpy.
+# Galgo contra kret-pdf-engine, el mejor rival, en las páginas de la arena. Necesita macOS, cmake, python3 y numpy.
 #   banco/arena.sh [SEMILLA] [MONSTRUO[:PAGINA]...]
-# MuPDF (AGPL) se descarga y se compila solo para medir a Quijote: Galgo no lo usa.
+# kret-pdf-engine (AGPL) se descarga y se compila solo para medirlo: Galgo no lo usa.
 set -e
 cd "$(dirname "$0")/.."
 semilla=${1:-860008013}
@@ -10,16 +10,14 @@ monstruos=${*:-fractal gigapixel abismo malla infinito infinito:982335 infinito:
 t=target/duelo
 mkdir -p $t/out
 [ -d $t/arena ] || git clone -q https://github.com/devruso-php-caca/pdf-arena $t/arena
-git -C $t/arena checkout -q efc783b
-mu=$t/mupdf/mupdf-1.28.7-source
-if [ ! -f $mu/build/release/libmupdf.a ]; then
-    mkdir -p $t/mupdf
-    curl -fsSL https://mupdf.com/downloads/archive/mupdf-1.28.7-source.tar.gz | tar xz -C $t/mupdf
-    make -C $mu -j"$(sysctl -n hw.ncpu)" build=release HAVE_X11=no HAVE_GLUT=no libs > $t/mupdf.txt 2>&1 || { tail -20 $t/mupdf.txt; exit 1; }
+git -C $t/arena fetch -q origin
+git -C $t/arena checkout -q 62d975a
+# kret-pdf-engine, con su adaptador y la versión que fija la arena.
+if [ ! -x $t/kret/kret-pdf-engine ]; then
+    cmake -S $t/arena/medir/adaptadores/kret-pdf-engine -B $t/kret -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$PWD/$t/kret" > $t/kret.txt 2>&1 &&
+        cmake --build $t/kret --parallel >> $t/kret.txt 2>&1 || { tail -20 $t/kret.txt; exit 1; }
 fi
-# Las mismas opciones que medir/arena.py compilar.
-cc -std=c11 -O3 -I $mu/include $t/arena/medir/adaptadores/quijote/*.c $mu/build/release/libmupdf.a -lz \
-    $mu/build/release/libmupdf-third.a -lm -o $t/quijote_completo
 cargo build --release
 for m in $monstruos; do
     m=${m%:*}

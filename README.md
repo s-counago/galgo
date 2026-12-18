@@ -35,8 +35,8 @@ cargo run --release --example paginas -- FICHERO.pdf 1
 cargo run --release --bin banco_gigapixel -- singularidad_gigapixel.pdf [HILOS] [ZONA_KB] [SALIDA.ppm]
 ```
 
-En macOS, `banco/duelo.sh` compara el descompresor con el de Quijote, y `banco/arena.sh` los dos lectores completos. El segundo
-descarga y compila MuPDF para Quijote; Galgo no lo usa.
+En macOS, `banco/arena.sh` compara Galgo con kret-pdf-engine, el mejor rival de la arena, en todas sus pruebas. Lo descarga y
+lo compila solo para medirlo; Galgo no lo usa.
 
 `tests/dibujo.rs` compara el pintor con un cálculo a fuerza bruta, y lo que sale dibujando a trozos con lo que sale de una vez.
 `tests/formas.rs` hace lo mismo con los sombreados y los patrones, y compara la transparencia con las fórmulas de la especificación.
