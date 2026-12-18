@@ -421,6 +421,23 @@ unsafe fn literales<S: Simbolo>(o: *mut S, e: u32) -> *mut S {
     o.add(1 + (e >> 30 & 1) as usize)
 }
 
+/// Copia de `d - dist` a `d..fin`, de 16 bytes en 16, si `dist` es al menos `ancho` símbolos, que son 16 bytes. Escribe
+/// hasta 32 bytes más allá de `fin`. Casi todas caben en dos copias, y se hacen siempre: así no hay que preguntar
+/// después de la primera, que es lo que más se equivoca.
+#[inline(always)]
+unsafe fn copia<S>(mut d: *mut S, dist: usize, fin: *mut S, ancho: usize) {
+    let mut a = d.sub(dist);
+    loop {
+        (d as *mut u128).write_unaligned((a as *const u128).read_unaligned());
+        (d.add(ancho) as *mut u128).write_unaligned((a.add(ancho) as *const u128).read_unaligned());
+        d = d.add(2 * ancho);
+        if d >= fin {
+            break;
+        }
+        a = a.add(2 * ancho);
+    }
+}
+
 /// Copia de una distancia corta, donde origen y destino se pisan.
 #[inline(always)]
 unsafe fn copia_corta<S: Simbolo>(mut d: *mut S, dist: usize, fin: *mut S) {
@@ -510,15 +527,7 @@ unsafe fn nucleo<S: Simbolo>(
         }
         let f = o.add(largo);
         if dist >= ancho {
-            let (mut a, mut b) = (o.sub(dist), o);
-            loop {
-                (b as *mut u128).write_unaligned((a as *const u128).read_unaligned());
-                a = a.add(ancho);
-                b = b.add(ancho);
-                if b >= f {
-                    break;
-                }
-            }
+            copia(o, dist, f, ancho);
         } else {
             copia_corta(o, dist, f);
         }
@@ -534,7 +543,7 @@ unsafe fn nucleo<S: Simbolo>(
 #[inline(always)]
 unsafe fn paso<S: Simbolo>(z: &mut Bits, out: &mut *mut S, base: *const S, lit: *const u32, dis: *const u32) -> bool {
     let ancho = 16 / std::mem::size_of::<S>();
-    let mut o = *out;
+    let o = *out;
     z.recargar();
     let mut e = *lit.add((z.b & ((1 << TB_LIT) - 1)) as usize);
     if e & LITERAL != 0 {
@@ -584,15 +593,7 @@ unsafe fn paso<S: Simbolo>(z: &mut Bits, out: &mut *mut S, base: *const S, lit: 
     *z = y;
     let f = o.add(largo);
     if dist >= ancho {
-        let mut a = o.sub(dist);
-        loop {
-            (o as *mut u128).write_unaligned((a as *const u128).read_unaligned());
-            a = a.add(ancho);
-            o = o.add(ancho);
-            if o >= f {
-                break;
-            }
-        }
+        copia(o, dist, f, ancho);
     } else {
         copia_corta(o, dist, f);
     }
