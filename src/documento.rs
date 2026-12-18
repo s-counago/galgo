@@ -2,7 +2,7 @@
 //!
 //! Nada se carga hasta que se pide. Las tablas xref clásicas ni siquiera se leen: se comprueba dónde están y cada
 //! entrada, que ocupa 20 bytes exactos, se consulta en el fichero.
-use crate::flujo::{descomprimir, descomprimir_en_memoria, leer_en, Config, Destino, Tabla};
+use crate::flujo::{descomprimir, descomprimir_en_memoria, leer_en, zonas, Destino, Tabla};
 use crate::inflar::{inflar_zlib_en, Inflador, RELLENO};
 use crate::objeto::{Dic, Fallo, Flujo, Lexer, Obj};
 use std::collections::{HashMap, HashSet};
@@ -530,7 +530,7 @@ impl Documento {
         let mut resto = &filtros[..];
         match filtros.split_first() {
             Some(((n, p), otros)) if es_flate(n) && len >= GRANDE => {
-                let cfg = Config { zona: 256 * 1024, ..Config::default() };
+                let cfg = zonas(len);
                 // Deflate no comprime más de 1032 veces: un tamaño mayor es mentira.
                 let directo = esperados.filter(|&e| predictor(p) == 1 && otros.is_empty() && e as u64 <= len * 1032);
                 *sal = match directo {

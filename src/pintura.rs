@@ -7,7 +7,7 @@
 //! descomprimen, sin tenerlas nunca enteras.
 use crate::contenido::{Contexto, Matriz};
 use crate::documento::{error, Documento, Error, Res};
-use crate::flujo::{descomprimir, Config, Destino, Tabla};
+use crate::flujo::{descomprimir, zonas, Destino, Tabla};
 use crate::hilos::paralelo;
 use crate::objeto::{Flujo, Obj};
 use crate::sombra::Degradado;
@@ -525,7 +525,7 @@ fn reducir(doc: &Documento, m: &Muestras, xb: &[u32], yb: &[u32]) -> Res<Px> {
     let (pos, len) = doc.situar(&m.flujo)?;
     let nueva = |b: &[u32]| Mutex::new(Fila { faltan: (b[1] - b[0]) as u64 * m.bytes_fila() as u64, suma: Vec::new(), px: Vec::new() });
     let r = Reductor { m, xb, yb, filas: yb.windows(2).map(nueva).collect() };
-    descomprimir(doc.fichero(), pos, len, Config { zona: 256 * 1024, ..Config::default() }, &r)?;
+    descomprimir(doc.fichero(), pos, len, zonas(len), &r)?;
     let (w, h) = (xb.len() - 1, yb.len() - 1);
     let mut px = Vec::with_capacity(w * h * m.n.min(3));
     for (j, f) in r.filas.iter().enumerate() {

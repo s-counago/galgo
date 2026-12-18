@@ -71,6 +71,13 @@ impl Default for Config {
     }
 }
 
+/// Para un flujo de `len` bytes comprimidos. Cada zona cuesta buscar su primer bloque y coserla con la anterior, así
+/// que mejor grandes; pero no tanto que un hilo se quede con pocas.
+pub fn zonas(len: u64) -> Config {
+    let c = Config::default();
+    Config { zona: (len as usize / (c.hilos * 8)).clamp(256 * 1024, 1024 * 1024), ..c }
+}
+
 /// Lee sin mover el cursor: varios hilos comparten el fichero. No se usa mmap porque sus páginas cuentan como RAM.
 pub fn leer_en(f: &File, buf: &mut [u8], pos: u64) -> io::Result<usize> {
     let mut hecho = 0;

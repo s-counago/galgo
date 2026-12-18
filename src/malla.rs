@@ -5,7 +5,7 @@
 //! del trozo que acaba de descomprimir.
 use crate::contenido::{Contexto, Matriz};
 use crate::documento::{Error, Res};
-use crate::flujo::{a_bytes, descomprimir, Config, Destino, Tabla};
+use crate::flujo::{a_bytes, descomprimir, zonas, Destino, Tabla};
 use crate::hilos::paralelo;
 use crate::objeto::Flujo;
 use crate::sombra::{color, Sombra};
@@ -144,7 +144,7 @@ impl Malla {
         };
         if d.columnas > 0 && cx.doc.es_flate_simple(&d.flujo)? {
             let (pos, len) = cx.doc.situar(&d.flujo)?;
-            descomprimir(cx.doc.fichero(), pos, len, Config { zona: 256 * 1024, ..Config::default() }, &t)?;
+            descomprimir(cx.doc.fichero(), pos, len, zonas(len), &t)?;
             t.coser();
         } else {
             let b = cx.doc.datos(&d.flujo)?;
