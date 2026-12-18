@@ -8,8 +8,9 @@
 //!
 //! Se evalúa por carriles: cada instrucción, para muchos puntos a la vez. En un bucle, el punto que acaba deja su sitio
 //! al siguiente, aunque sea de otro lote. Acaba al dar todas las vueltas, al fallar la condición (entonces ya no
-//! cambiaría nada) o antes: si su estado se repite exactamente, las vueltas que quedan se calculan de golpe. Los
-//! contadores no se calculan vuelta a vuelta: salen de las vueltas dadas.
+//! cambiaría nada) o antes: si su estado se repite exactamente, las vueltas que quedan se calculan de golpe. Si después
+//! del bucle nadie mira ese estado, basta con que se vea que se acerca a un ciclo. Los contadores no se calculan vuelta
+//! a vuelta: salen de las vueltas dadas.
 use crate::documento::{error, Res};
 use crate::objeto::es_blanco;
 use std::collections::HashMap;
@@ -18,6 +19,10 @@ use std::collections::HashMap;
 const CARRILES: usize = 64;
 /// Cada cuántas vueltas se mira si un punto ha entrado en un ciclo.
 const MIRAR: u64 = 16;
+/// Cuánto, relativo a su tamaño, le puede quedar por moverse al estado de un punto que se acerca a un ciclo para darlo
+/// por dentro de él. Solo si después nadie mira el estado: entonces solo importa que la condición ya no falle, y los
+/// contadores, que son exactos.
+const CERCA: f64 = 1e-9;
 const MAX_PILA: usize = 100;
 const MAX_NODOS: usize = 1 << 22;
 
@@ -747,6 +752,8 @@ struct Bucle {
     /// De `cambian`, las que avanzan a paso fijo sin que nadie las lea, y las demás.
     contadores: Vec<usize>,
     nucleo: Vec<usize>,
+    /// Si lo que deja el bucle en las posiciones del núcleo no llega a las salidas: entonces vale con acercarse a un ciclo.
+    tolerante: bool,
 }
 /// Hasta aquí, los enteros de un `f64` son exactos.
 const ENTEROS: f64 = (1u64 << 53) as f64;
@@ -789,8 +796,7 @@ impl Bucle {
             }
             Some((c, contadores.iter().map(|&k| paso(k).unwrap()).collect()))
         });
-        let aparte = aparte.flatten();
-        Ok(Bucle { vueltas, alto: ent.len(), codigo, aparte, cambian, condicion: comun.is_some(), contadores, nucleo })
+        Ok(Bucle { vueltas, alto: ent.len(), codigo, aparte: aparte.flatten(), cambian, condicion: comun.is_some(), contadores, nucleo, tolerante: false })
     }
 
     fn evaluar(&self, o: &mut impl Origen) {
@@ -819,8 +825,9 @@ impl Bucle {
         // Estado guardado para detectar ciclos, cuándo se guardó, y cuándo se guarda otro.
         let mut viejo = vec![[0f64; CARRILES]; n];
         let (mut cuando, mut guardar) = ([0u64; CARRILES], [0u64; CARRILES]);
-        // Si hay algo guardado.
+        // Si hay algo guardado. Y si casi se repetía: cuánto se había movido en un periodo, y cuándo se vuelve a mirar.
         let mut guardado = [false; CARRILES];
+        let (mut distancia, mut confirmar) = ([0f64; CARRILES], [u64::MAX; CARRILES]);
         let mut reloj = 0u64;
         let mut activos = 0;
         // Si ha llegado un punto con el que un contador no sería exacto: entonces se calculan todos vuelta a vuelta.
@@ -844,6 +851,7 @@ impl Bucle {
                         }
                         // Los ciclos tardan en aparecer, y la mayoría de los puntos acaba antes: hasta un rato después no se guarda.
                         (quien[l], fin[l], cuando[l], guardar[l], guardado[l]) = ((lote, i as u32), reloj + self.vueltas, reloj, reloj + 2 * MIRAR, false);
+                        confirmar[l] = u64::MAX;
                         true
                     }
                     None => false,
@@ -876,6 +884,7 @@ impl Bucle {
                     }
                     viejo.iter_mut().for_each(|v| v[l] = v[u]);
                     (quien[l], fin[l], cuando[l], guardar[l], guardado[l]) = (quien[u], fin[u], cuando[u], guardar[u], guardado[u]);
+                    (distancia[l], confirmar[l]) = (distancia[u], confirmar[u]);
                 }
             }};
         }
@@ -894,7 +903,7 @@ impl Bucle {
                         }
                     }
                     // Lo guardado de los contadores no vale.
-                    (guardar[l], guardado[l]) = (reloj, false);
+                    (guardar[l], guardado[l], confirmar[l]) = (reloj, false, u64::MAX);
                 }
                 (aparte, codigo) = (None, &self.codigo);
                 suma.fill(None);
@@ -925,21 +934,31 @@ impl Bucle {
                 primero = fin[..activos].iter().copied().min().unwrap_or(0);
             }
             if reloj % MIRAR == 0 {
-                // Para todos a la vez, cuáles podrían repetirse. Con `==`, que se calcula de varios en varios: un -0 y un 0
-                // pasarían por iguales, y luego se miran los bits.
-                let mut igual = [true; CARRILES];
+                // Para todos a la vez, cuáles vuelven casi a lo guardado, de varios en varios: por la distancia relativa entre
+                // los dos estados. Si no se tolera nada, los que vuelven a lo mismo, que luego se miran bit a bit.
+                let (mut lejos, mut tam) = ([0f64; CARRILES], [0f64; CARRILES]);
                 for &k in &self.nucleo {
                     let (f, v) = (&r[fila[self.cambian[k] as usize] as usize], &viejo[k]);
                     for l in 0..CARRILES {
-                        igual[l] &= f[l] == v[l];
+                        let m = f[l].abs().max(v[l].abs());
+                        (lejos[l], tam[l]) = (lejos[l] + (f[l] - v[l]) * (f[l] - v[l]), tam[l] + m * m);
                     }
                 }
+                let tolera = if self.tolerante { CERCA * CERCA } else { 0.0 };
+                let cerca: [bool; CARRILES] = std::array::from_fn(|l| lejos[l] == 0.0 || lejos[l] <= tolera * tam[l]);
                 for l in 0..activos {
-                    if !(igual[l] && guardado[l] || reloj >= guardar[l]) {
+                    if !(cerca[l] && guardado[l] || reloj >= guardar[l]) {
                         continue;
                     }
                     let ahora = |k: usize| r[fila[self.cambian[k] as usize] as usize][l];
-                    if guardado[l] && self.nucleo.iter().all(|&k| ahora(k).to_bits() == viejo[k][l].to_bits()) {
+                    let exacto = self.nucleo.iter().all(|&k| ahora(k).to_bits() == viejo[k][l].to_bits());
+                    // Si vuelve casi, se mira cuánto ha cambiado en un periodo, y otra vez en el siguiente: si cada vez cambia
+                    // ρ veces lo de antes, con ρ < 1, se está acercando a un ciclo, y lo que le queda por moverse es como
+                    // mucho d·ρ/(1 - ρ). Un punto que deriva poco a poco no baja de ρ = 1.
+                    let d = (lejos[l] / tam[l]).sqrt();
+                    let casi = self.tolerante && guardado[l] && !exacto && d <= CERCA && tam[l] >= f64::MIN_POSITIVE;
+                    let razon = d / distancia[l];
+                    if guardado[l] && (exacto || casi && reloj == confirmar[l] && razon < 1.0 && d * razon / (1.0 - razon) <= CERCA) {
                         // Con este periodo todo se repite, salvo los contadores, que avanzan siempre lo mismo.
                         let periodo = reloj - cuando[l];
                         let saltos = (fin[l] - reloj) / periodo;
@@ -961,13 +980,21 @@ impl Bucle {
                             }
                             guardar[l] = u64::MAX;
                         }
+                    } else if casi && (confirmar[l] == u64::MAX || reloj == confirmar[l]) {
+                        // Se vuelve a mirar dentro de un periodo, desde aquí.
+                        let periodo = reloj - cuando[l];
+                        for k in 0..n {
+                            viejo[k][l] = ahora(k);
+                        }
+                        (cuando[l], guardar[l], distancia[l], confirmar[l]) = (reloj, reloj + periodo, d, reloj + periodo);
                     } else if reloj >= guardar[l] {
                         for k in 0..n {
                             viejo[k][l] = ahora(k);
                         }
                         // La espera crece con lo que ya lleva: así el ciclo aparece poco después de empezar, por largo que sea.
                         let lleva = self.vueltas - (fin[l] - reloj);
-                        (cuando[l], guardar[l], guardado[l]) = (reloj, reloj + (lleva / 4).max(MIRAR), true);
+                        (cuando[l], guardar[l], guardado[l], distancia[l]) = (reloj, reloj + (lleva / 4).max(MIRAR), true, f64::INFINITY);
+                        confirmar[l] = u64::MAX;
                     }
                 }
                 if primero <= reloj {
@@ -1150,6 +1177,8 @@ impl Programa {
 
         // Lo que se repite al menos cuatro veces seguidas es un bucle.
         let mut p = Programa { pasos: Vec::new(), salidas: n };
+        // De cada bucle, su paso y dónde acaba en `orden`.
+        let mut bucles: Vec<(usize, usize)> = Vec::new();
         let mut recto: Option<Efecto> = None;
         let mut i = 0;
         while i < orden.len() {
@@ -1171,6 +1200,7 @@ impl Programa {
                     p.pasos.push(Paso::Recto(generar(&g, r.ent.len(), &r.sal, false)?));
                 }
                 p.pasos.push(Paso::Bucle(Bucle::nuevo(&mut g, &e.ent, &e.sal, veces as u64)?));
+                bucles.push((p.pasos.len() - 1, i + periodo * veces));
             } else {
                 recto = Some(match recto {
                     None => e,
@@ -1182,6 +1212,24 @@ impl Programa {
         if let Some(mut r) = recto {
             r.sal.drain(..r.sal.len() - n);
             p.pasos.push(Paso::Recto(generar(&g, r.ent.len(), &r.sal, false)?));
+        }
+        // El último bucle tolera si las salidas no dependen de cómo deja el núcleo: se sigue con símbolos lo que viene
+        // detrás, desde la pila con la que acaba.
+        if let Some(&(k, fin)) = bucles.last() {
+            let forma: Vec<bool> = efectos[orden[fin - 1]].sal.iter().map(|&x| g.logico[x as usize]).collect();
+            let mut s: Vec<Id> = forma.iter().enumerate().map(|(i, &l)| g.ent(i, l)).collect();
+            let propia = s.clone();
+            for &j in &orden[fin..] {
+                if efectos[j].ent != s.iter().map(|&x| g.logico[x as usize]).collect::<Vec<_>>() {
+                    s.clear();
+                    break;
+                }
+                s = g.componer(&s, &efectos[j].sal);
+            }
+            if let Paso::Bucle(b) = &mut p.pasos[k] {
+                let nucleo: Vec<Id> = b.nucleo.iter().map(|&j| propia[b.cambian[j] as usize]).collect();
+                b.tolerante = s.len() >= n && nucleo.iter().all(|&x| !g.depende(&s[s.len() - n..], x));
+            }
         }
         Ok(p)
     }
@@ -1388,6 +1436,24 @@ mod pruebas {
         assert!(q.pasos.iter().any(|p| matches!(p, Paso::Bucle(b) if b.aparte.is_some())));
         // Un contador que no cabe entero en un f64 al final.
         comparar(&t, 2, &[(-1.0, 9007199254740900.0), (0.1, -3.0)]);
+    }
+    #[test]
+    fn casi_ciclos() {
+        // z = z² + c contando, y z se tira al acabar: basta con acercarse a un ciclo. Lo que cuenta es lo mismo.
+        let m = "2 copy dup mul exch dup mul add 4 lt {2 copy mul 2 mul 3 1 roll dup mul exch dup mul exch sub 4 index add exch 3 index add 3 -1 roll 1 add 3 1 roll} if ";
+        let tolera = |p: &Programa| p.pasos.iter().any(|p| matches!(p, Paso::Bucle(b) if b.tolerante));
+        let mut p = rejilla(12, -2.0, 1.0);
+        p.extend([(-0.75, 0.01), (0.2501, 0.0), (-1.25, 0.001), (0.25, 0.0), (-0.1225, 0.7448)]);
+        assert!(tolera(&comparar(&format!("{{ 0 0 0 {} pop pop 3 1 roll pop pop }}", m.repeat(2000)), 1, &p)));
+        // Si z sale, no.
+        assert!(!tolera(&comparar(&format!("{{ 0 0 0 {} pop }}", m.repeat(300)), 1, &p)));
+        // x avanza poco a poco hasta pasar de 1: casi vuelve a lo mismo, pero no se acerca a nada.
+        let t = format!("{{ 0 {} 3 1 roll pop pop }}", "2 index 1 lt { 3 -1 roll 2 index add 3 1 roll 1 add } if ".repeat(6000));
+        let mut p = Vec::new();
+        for paso in [2.5e-11, 1e-11, 4e-11, 3e-12] {
+            p.extend([100.0, 1000.0, 3000.0, 5000.0, 5999.5, -1.0].map(|k| (1.0 - k * paso, paso)));
+        }
+        assert!(tolera(&comparar(&t, 1, &p)));
     }
     #[test]
     fn por_lotes() {

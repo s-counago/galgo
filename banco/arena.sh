@@ -1,6 +1,6 @@
 #!/bin/sh
 # Galgo contra kret-pdf-engine, el mejor rival, en las páginas de la arena. Necesita macOS, cmake, python3 y numpy.
-#   banco/arena.sh [SEMILLA] [MONSTRUO[:PAGINA]...]
+#   [PREPARAR=1] banco/arena.sh [SEMILLA] [MONSTRUO[:PAGINA]...]
 # kret-pdf-engine (AGPL) se descarga y se compila solo para medirlo: Galgo no lo usa.
 set -e
 cd "$(dirname "$0")/.."
@@ -26,4 +26,5 @@ for m in $monstruos; do
     case $m in gigapixel) mas="--lado 30000" ;; *) mas= ;; esac
     [ -f $f ] || python3 $t/arena/generar.py $m --semilla "$semilla" $mas --out $t/out > /dev/null
 done
-python3 banco/arena.py $t $monstruos
+# Con PREPARAR=1 solo deja listos los lectores y los PDFs, para medir otra cosa.
+[ -n "$PREPARAR" ] || python3 banco/arena.py $t $monstruos

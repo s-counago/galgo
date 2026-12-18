@@ -21,7 +21,8 @@ transparencia y texto en Helvetica. Si una página usa algo que no conoce, da un
 - `src/textura.rs`: formularios y celdas guardados ya dibujados, a varios tamaños.
 - `src/sombra.rs` y `src/malla.rs`: sombreados. Los triángulos se pintan según se descomprimen, en cualquier orden.
 - `src/funcion.rs` y `src/postscript.rs`: funciones. Los programas se convierten en un grafo sin pila, se les reconocen los bucles
-  desenrollados y se ejecutan por columnas. Cada hilo va cogiendo filas sin vaciar sus carriles entre una y otra.
+  desenrollados y se ejecutan por columnas. Cada hilo va cogiendo filas sin vaciar sus carriles entre una y otra. Un
+  punto sale del bucle cuando su estado se repite, o, si luego nadie lo lee, cuando se ve que converge a un ciclo.
 - `src/dibujo.rs`: de página a imagen. Lo pequeño se interpreta entero y se pinta; lo enorme, a trozos según se descomprime.
 - `src/franjas.rs`: pinta lo enorme mientras llega. Cada hilo coge una franja de la página y pinta en orden lo que haya.
 - `src/hilos.rs`: los hilos, que se arrancan una vez y se reparten las tareas.

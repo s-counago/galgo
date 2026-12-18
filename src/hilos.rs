@@ -8,8 +8,13 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
+/// Los núcleos que hay, o los que diga `GALGO_HILOS`, para hacer pruebas.
 pub fn nucleos() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get())
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("GALGO_HILOS").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0);
+        n.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+    })
 }
 
 /// Un reparto en marcha.

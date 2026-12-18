@@ -1,0 +1,28 @@
+name: lab
+# Experimentos a mano en un Mac: deja listos Galgo, kret-pdf-engine y los PDFs, y ejecuta `orden`.
+on:
+  workflow_dispatch:
+    inputs:
+      monstruos:
+        description: PDFs que generar
+        default: ovillo abismo
+      orden:
+        description: Órdenes de shell, con los PDFs en target/duelo/out
+        required: true
+permissions:
+  contents: read
+jobs:
+  lab:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m venv v && v/bin/pip -q install numpy
+      - run: sysctl machdep.cpu.brand_string hw.ncpu hw.memsize
+      - run: PATH="$PWD/v/bin:$PATH" PREPARAR=1 sh banco/arena.sh 860008013 $MONSTRUOS
+        env:
+          MONSTRUOS: ${{ inputs.monstruos }}
+      - run: cargo build --release --examples
+      - run: sh -c "$ORDEN"
+        env:
+          ORDEN: ${{ inputs.orden }}
