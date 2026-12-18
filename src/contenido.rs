@@ -505,6 +505,32 @@ fn leer_numero(b: &[u8], p: usize) -> (f64, usize) {
     }
     leer_numero_raro(b, p)
 }
+/// Los números que vienen seguidos desde `p`, para `f`, y dónde se sigue.
+#[inline(always)]
+fn numeros(b: &[u8], mut p: usize, n: usize, mut f: impl FnMut(f64)) -> usize {
+    // Casi siempre van separados por un blanco. Dónde acaba cada uno se adivina aparte, sin esperar a sus cifras: así
+    // el siguiente se puede ir leyendo a la vez.
+    while p < n && clase(b, p) == NUMERO {
+        let fin = bajos(ocho(b, p)) as u128 | (bajos(ocho(b, p + 8)) as u128) << 64;
+        let e = p + (fin.trailing_zeros() / 8) as usize;
+        let (v, q) = leer_numero(b, p);
+        f(v);
+        // Si acaba donde se adivinó, acaba en un blanco: no es una cifra ni una letra y está por debajo de 0x21.
+        p = if q == e && fin != 0 { e + 1 } else { tras_numero(b, q) };
+    }
+    p
+}
+/// Bit alto de los bytes de `v` que valen como mucho 0x20. Detrás del primero puede marcar alguno más.
+#[inline(always)]
+fn bajos(v: u64) -> u64 {
+    v.wrapping_sub(0x2121_2121_2121_2121) & !v & 0x8080_8080_8080_8080
+}
+/// Por dónde se sigue tras un número que acaba en `q`, si no acababa donde se había adivinado.
+#[cold]
+#[inline(never)]
+fn tras_numero(b: &[u8], q: usize) -> usize {
+    q + (clase(b, q) == BLANCO) as usize
+}
 /// Muchas cifras, o algo que no es un número: entonces vale cero, como en otros lectores.
 #[cold]
 fn leer_numero_raro(b: &[u8], p: usize) -> (f64, usize) {
@@ -708,13 +734,10 @@ impl<'a> Interprete<'a> {
             match clase(b, p) {
                 BLANCO => p += 1,
                 NUMERO => {
-                    // Casi siempre vienen varios seguidos, separados por un blanco.
-                    while p < n && clase(b, p) == NUMERO {
-                        let (v, q) = leer_numero(b, p);
+                    p = numeros(b, p, n, |v| {
                         self.nums[self.nn & 31] = v;
                         self.nn += 1;
-                        p = q + (clase(b, q) == BLANCO) as usize;
-                    }
+                    })
                 }
                 LETRA => {
                     let ini = p;
@@ -1867,6 +1890,38 @@ mod pruebas {
             let mut b = t.as_bytes().to_vec();
             b.extend([b' '; 24]);
             assert_eq!(leer_numero(&b, 0), (0.0, t.len()), "{t}");
+        }
+    }
+    #[test]
+    fn numeros_seguidos() {
+        // Contra lo de siempre: leer uno, y luego ver si detrás hay un blanco.
+        let piezas: [&[u8]; 16] = [b"1", b"-2.5", b"13963.50000", b"+.5", b"1234567890.12345", b"12345678901234567", b"5x", b"1.2.3", b"-", b".", b"7", b" ", b"\n", b"\x01", b"[", b"/"];
+        let mut azar = 12345u64;
+        for _ in 0..20000 {
+            let mut b = Vec::new();
+            for _ in 0..12 {
+                azar = azar.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                b.extend_from_slice(piezas[(azar >> 60) as usize]);
+            }
+            let n = b.len();
+            b.extend([b' '; MARGEN]);
+            let mut p = 0;
+            while p < n {
+                if clase(&b, p) != NUMERO {
+                    p += 1;
+                    continue;
+                }
+                let (mut a, mut q) = (Vec::new(), p);
+                while q < n && clase(&b, q) == NUMERO {
+                    let (v, r) = leer_numero(&b, q);
+                    a.push(v);
+                    q = r + (clase(&b, r) == BLANCO) as usize;
+                }
+                let mut c = Vec::new();
+                assert_eq!(numeros(&b, p, n, |v| c.push(v)), q, "{:?}", String::from_utf8_lossy(&b[..n]));
+                assert_eq!(a, c);
+                p = q;
+            }
         }
     }
     #[test]
