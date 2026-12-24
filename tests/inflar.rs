@@ -158,3 +158,40 @@ fn un_panico_no_cuelga() {
         assert!(r.is_err());
     }
 }
+
+/// De una vez y en memoria, con la ventana conocida: lo mismo que miniz_oxide, también con la entrada corrupta.
+#[test]
+fn en_memoria_como_miniz() {
+    use galgo::inflar::{inflar_zlib, Inflador, RELLENO};
+    use miniz_oxide::inflate::decompress_to_vec_with_limit;
+    let mut z = Inflador::en(0);
+    let mut inflar = |m: &[u8]| {
+        let mut e = m.to_vec();
+        e.resize(m.len() + RELLENO, 0);
+        inflar_zlib(&e, &mut z, 1 << 22)
+    };
+    let (mut s, mut iguales) = (99u64, 0);
+    for clase in 0..5 {
+        for nivel in [0u8, 1, 6, 9] {
+            let d = datos(clase, 1_000_000);
+            assert!(inflar(&miniz_oxide::deflate::compress_to_vec_zlib(&d, nivel)).unwrap() == d, "clase {clase} nivel {nivel}");
+            let bueno = miniz_oxide::deflate::compress_to_vec_zlib(&d[..20_000], nivel);
+            for _ in 0..300 {
+                let mut m = bueno.clone();
+                for _ in 0..1 + azar(&mut s) % 3 {
+                    let k = 2 + azar(&mut s) as usize % (m.len() - 2);
+                    m[k] ^= 1 << (azar(&mut s) % 8);
+                }
+                // Sin la cabecera zlib, porque Galgo no comprueba el Adler-32.
+                let suyo = decompress_to_vec_with_limit(&m[2..], 1 << 22).ok();
+                let mio = inflar(&m);
+                // Galgo admite códigos incompletos que miniz rechaza, pero no al revés.
+                if suyo.is_some() {
+                    assert!(mio == suyo, "clase {clase} nivel {nivel}");
+                    iguales += 1;
+                }
+            }
+        }
+    }
+    assert!(iguales > 1000, "{iguales}");
+}

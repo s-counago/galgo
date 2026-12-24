@@ -16,16 +16,19 @@ pub const COLA: usize = 258 + 64;
 const TB_LIT: u32 = 11;
 const TB_DIS: u32 = 8;
 const TB_PRE: u32 = 7;
+/// Bits de la tabla fundida (véase `fundir`). Con uno más, las de dos carriles no caben en la caché L1.
+const TB_FUN: usize = 11;
+/// Lo más largo que se copia desde la tabla fundida: con símbolos de 16 bits, 32 bytes.
+const LARGO_FUN: usize = 16;
+/// En la tabla fundida, que hay que ir por las otras.
+const OTRAS: u64 = 128;
 // Primaria más subtablas. 2342 y 402 son los máximos (programa `enough` de zlib) para 11/15 y 8/15 bits.
 const MAX_LIT: usize = 2342;
 const MAX_DIS: usize = 402;
 
 // Entrada: bits 0-7, bits que consume (código y extra); 8-12, longitud del código, o bits de la subtabla;
-// 16-29, literal, base o comienzo de la subtabla. Banderas en 13-15, 30 y 31. Un literal no usa las banderas de abajo
-// ni la longitud: en los bits 8-15 puede llevar otro.
+// 16-29, literal, base o comienzo de la subtabla. Banderas en 13-15 y 31.
 const LITERAL: u32 = 1 << 31;
-/// Un literal con otro detrás, en los bits 8-15, si los dos códigos caben juntos en la tabla primaria.
-const DOBLE: u32 = 1 << 30;
 const RARA: u32 = 1 << 15; // subtabla, fin de bloque o código sin asignar
 const SUBTABLA: u32 = 1 << 14;
 const FIN: u32 = 1 << 13;
@@ -67,6 +70,8 @@ pub trait Simbolo: Copy {
     /// `VENTANA` símbolos anteriores a la salida existen siempre.
     const COMPROBAR: bool;
     fn de(b: u8) -> Self;
+    /// Escribe en `o` los símbolos que hay en los bits 0-7 y 16-23.
+    unsafe fn dos(o: *mut Self, v: u64);
 }
 impl Simbolo for u8 {
     const COMPROBAR: bool = true;
@@ -74,12 +79,20 @@ impl Simbolo for u8 {
     fn de(b: u8) -> u8 {
         b
     }
+    #[inline(always)]
+    unsafe fn dos(o: *mut u8, v: u64) {
+        (o as *mut [u8; 2]).write([v as u8, (v >> 16) as u8]);
+    }
 }
 impl Simbolo for u16 {
     const COMPROBAR: bool = false;
     #[inline(always)]
     fn de(b: u8) -> u16 {
         b as u16
+    }
+    #[inline(always)]
+    unsafe fn dos(o: *mut u16, v: u64) {
+        (o as *mut [u16; 2]).write([v as u16, (v >> 16) as u16]);
     }
 }
 
@@ -92,6 +105,8 @@ pub struct Inflador {
     pub bit: u64,
     lit: [u32; MAX_LIT],
     dis: [u32; MAX_DIS],
+    /// La tabla fundida.
+    fun: [u64; 1 << TB_FUN],
 }
 
 #[inline(always)]
@@ -237,21 +252,118 @@ fn construir(tab: &mut [u32], tb: u32, lens: &[u8], tipo: Tipo) -> bool {
             }
         }
     }
-    if tipo == Tipo::Literales {
-        // Con los bits que deja libres un literal corto, el siguiente símbolo a veces está entero: si es otro literal,
-        // salen los dos de una vez. Hacia atrás, para que `j >> l1`, que es menor, aún no esté cambiada.
-        for j in (0..prim).rev() {
-            let e = tab[j];
-            if e & LITERAL != 0 {
-                let l1 = e & 0xFF;
-                let f = tab[j >> l1];
-                if f & LITERAL != 0 && l1 + (f & 0xFF) <= tb {
-                    tab[j] = LITERAL | DOBLE | (e & 0xFF_0000) | (f >> 16 & 0xFF) << 8 | (l1 + (f & 0xFF));
+    true
+}
+
+/// El primer código de cada longitud.
+fn primeros_codigos(lens: &[u8]) -> [u32; 16] {
+    let mut cuenta = [0u32; 16];
+    for &l in lens {
+        cuenta[l as usize & 15] += 1;
+    }
+    cuenta[0] = 0;
+    let mut sig = [0u32; 16];
+    for l in 1..16 {
+        sig[l] = (sig[l - 1] + cuenta[l - 1]) << 1;
+    }
+    sig
+}
+
+/// Los símbolos de `lens` que valen algo, ordenados por longitud, con su código del revés. Los de `l` bits van de `inicio[l]` a
+/// `inicio[l + 1]`. Deja `sig` tras el último código de cada longitud.
+fn ordenar<const N: usize>(lens: &[u8], sig: &mut [u32; 16]) -> ([usize; 17], [(u16, u16); N]) {
+    let mut inicio = [0usize; 17];
+    for &l in lens {
+        inicio[(l as usize & 15) + 1] += 1;
+    }
+    inicio[1] = 0; // los que no tienen código
+    for l in 1..16 {
+        inicio[l + 1] += inicio[l];
+    }
+    let mut v = [(0u16, 0u16); N];
+    let mut hueco = inicio;
+    for (s, &l) in lens.iter().enumerate() {
+        let l = l as usize & 15;
+        if l > 0 {
+            v[hueco[l] % N] = (invertir(sig[l], l), s as u16);
+            hueco[l] += 1;
+            sig[l] += 1;
+        }
+    }
+    (inicio, v)
+}
+fn invertir(c: u32, l: usize) -> u16 {
+    (c.reverse_bits() >> (32 - l)) as u16
+}
+
+/// La tabla fundida: con una sola consulta salen uno o dos literales, o una copia corta entera, con su distancia. La idea es de
+/// `std.compress.deflate`, de Blood (MIT); aquí sirve también para símbolos con marcadores.
+///
+/// Bits 0-7, los que consume, u `OTRAS`; 8-15, dónde empiezan los bits extra de la distancia; 16-23, símbolos que salen; 24-31,
+/// cuántos son literales; 32-63, los dos literales, en 16 bits cada uno, o la base de la distancia y la máscara de sus bits extra.
+///
+/// Se hace por duplicación: con los códigos de hasta `n` bits puestos, las `1 << n` primeras entradas valen, y repetidas son las
+/// de `n + 1` a falta de lo que mide justo eso. Así no hay que mirar qué toca en cada una.
+fn fundir(fun: &mut [u64; 1 << TB_FUN], lit: &[u8], dis: &[u8]) {
+    const M: usize = (1 << TB_FUN) - 1;
+    let (mut sl, mut sd) = (primeros_codigos(lit), primeros_codigos(dis));
+    let (il, literales) = ordenar::<256>(&lit[..256], &mut sl);
+    let (id, distancias) = ordenar::<32>(dis, &mut sd);
+    // Las longitudes que se copian de golpe, una por cada valor de sus bits extra: código, bits y longitud.
+    let mut copias = [(0usize, 0usize, 0usize); LARGO_FUN];
+    let mut hay = 0;
+    for (s, &l) in lit.iter().enumerate().skip(256) {
+        let l = l as usize & 15;
+        if l == 0 {
+            continue;
+        }
+        let c = invertir(sl[l], l) as usize;
+        sl[l] += 1;
+        let Some(k) = s.checked_sub(257).filter(|&k| k < 29) else { continue };
+        let extra = EXTRA_LARGO[k] as usize;
+        for e in 0..1 << extra {
+            let largo = BASE_LARGO[k] as usize + e;
+            if largo <= LARGO_FUN && l + extra < TB_FUN {
+                copias[hay] = (c | e << l, l + extra, largo);
+                hay += 1;
+            }
+        }
+    }
+    fun[0] = OTRAS;
+    for n in 1..=TB_FUN {
+        let (a, b) = fun.split_at_mut(1 << (n - 1));
+        b[..a.len()].copy_from_slice(a);
+        for &(c, s) in &literales[il[n]..il[n + 1]] {
+            fun[c as usize & M] = n as u64 | 1 << 16 | 1 << 24 | (s as u64) << 32;
+        }
+        for n1 in 1..n {
+            let primeros = &literales[il[n1]..il[n1 + 1]];
+            if primeros.is_empty() {
+                continue;
+            }
+            for &(c2, s2) in &literales[il[n - n1]..il[n - n1 + 1]] {
+                let x = n as u64 | 2 << 16 | 2 << 24 | (s2 as u64) << 48;
+                let c2 = (c2 as usize) << n1;
+                for &(c1, s1) in primeros {
+                    fun[(c2 | c1 as usize) & M] = x | (s1 as u64) << 32;
+                }
+            }
+        }
+        for &(c, l, largo) in &copias[..hay] {
+            if l >= n {
+                continue;
+            }
+            for &(cd, s) in &distancias[id[n - l]..id[n - l + 1]] {
+                let s = s as usize;
+                // Solo si origen y destino no se pisan: así vale una copia de golpe.
+                if s < 30 && BASE_DIST[s] as usize >= largo {
+                    let extra = EXTRA_DIST[s] as usize;
+                    fun[(c | (cd as usize) << l) & M] =
+                        (n + extra) as u64 | (n as u64) << 8 | (largo as u64) << 16 | (BASE_DIST[s] as u64) << 32 | ((1u64 << extra) - 1) << 48;
                 }
             }
         }
     }
-    true
 }
 
 impl Default for Inflador {
@@ -263,13 +375,22 @@ impl Default for Inflador {
 impl Inflador {
     /// Un decodificador colocado en el comienzo de un bloque.
     pub fn en(bit: u64) -> Inflador {
-        Inflador { fase: Fase::Cabecera, ultimo: false, resto: 0, bit, lit: [0; MAX_LIT], dis: [0; MAX_DIS] }
+        Inflador { fase: Fase::Cabecera, ultimo: false, resto: 0, bit, lit: [0; MAX_LIT], dis: [0; MAX_DIS], fun: [0; 1 << TB_FUN] }
     }
 
     pub fn reiniciar(&mut self, bit: u64) {
         self.fase = Fase::Cabecera;
         self.ultimo = false;
         self.bit = bit;
+    }
+
+    /// Las tres tablas de un bloque.
+    fn tablas(&mut self, lit: &[u8], dis: &[u8]) -> bool {
+        let bien = construir(&mut self.lit, TB_LIT, lit, Tipo::Literales) && construir(&mut self.dis, TB_DIS, dis, Tipo::Distancias);
+        if bien {
+            fundir(&mut self.fun, lit, dis);
+        }
+        bien
     }
 
     unsafe fn leer_cabecera(&mut self, z: &mut Bits, fin: *const u8) -> bool {
@@ -295,8 +416,7 @@ impl Inflador {
                 l[144..256].fill(9);
                 l[256..280].fill(7);
                 self.fase = Fase::Huffman;
-                construir(&mut self.lit, TB_LIT, &l, Tipo::Literales)
-                    && construir(&mut self.dis, TB_DIS, &[5; 32], Tipo::Distancias)
+                self.tablas(&l, &[5; 32])
             }
             2 => {
                 let (nlit, ndis) = (z.tomar(5) as usize + 257, z.tomar(5) as usize + 1);
@@ -343,10 +463,7 @@ impl Inflador {
                     i += rep as usize;
                 }
                 self.fase = Fase::Huffman;
-                i == total
-                    && lens[256] != 0
-                    && construir(&mut self.lit, TB_LIT, &lens[..nlit], Tipo::Literales)
-                    && construir(&mut self.dis, TB_DIS, &lens[nlit..total], Tipo::Distancias)
+                i == total && lens[256] != 0 && self.tablas(&lens[..nlit], &lens[nlit..total])
             }
             _ => false,
         }
@@ -412,15 +529,6 @@ impl Inflador {
     }
 }
 
-/// Escribe el literal de una entrada de la tabla primaria, o los dos si es doble, y dice dónde sigue. Siempre escribe
-/// dos: si solo hay uno, el segundo se pisa luego.
-#[inline(always)]
-unsafe fn literales<S: Simbolo>(o: *mut S, e: u32) -> *mut S {
-    o.write(S::de((e >> 16) as u8));
-    o.add(1).write(S::de((e >> 8) as u8));
-    o.add(1 + (e >> 30 & 1) as usize)
-}
-
 /// Copia de `d - dist` a `d..fin`, de 16 bytes en 16, si `dist` es al menos `ancho` símbolos, que son 16 bytes. Escribe
 /// hasta 32 bytes más allá de `fin`. Casi todas caben en dos copias, y se hacen siempre: así no hay que preguntar
 /// después de la primera, que es lo que más se equivoca.
@@ -476,14 +584,10 @@ unsafe fn nucleo<S: Simbolo>(
         z.recargar();
         let mut e = *lit.add((z.b & ((1 << TB_LIT) - 1)) as usize);
         if e & LITERAL != 0 {
-            o = literales(o, e);
+            o.write(S::de((e >> 16) as u8));
+            o = o.add(1);
             z.quitar(e & 0xFF);
-            e = *lit.add((z.b & ((1 << TB_LIT) - 1)) as usize);
-            if e & LITERAL != 0 {
-                o = literales(o, e);
-                z.quitar(e & 0xFF);
-                continue;
-            }
+            continue;
         }
         if e & RARA != 0 {
             if e & SUBTABLA != 0 {
@@ -538,16 +642,54 @@ unsafe fn nucleo<S: Simbolo>(
     r
 }
 
-/// Un símbolo, o un literal y lo que le sigue, por el camino rápido: sin comprobar límites. Devuelve `true`, sin
-/// haber consumido nada, si toca algo que no es rutina (fin de bloque o datos inválidos).
+/// La distancia de una entrada de la tabla fundida. Si es de literales sale una cualquiera, de 256 a 1022.
 #[inline(always)]
-unsafe fn paso<S: Simbolo>(z: &mut Bits, out: &mut *mut S, base: *const S, lit: *const u32, dis: *const u32) -> bool {
+fn distancia(z: &Bits, x: u64) -> usize {
+    ((x >> 32 & 0xFFFF) + (z.b >> (x >> 8 & 63) & x >> 48) + (x >> 16 & 0x300)) as usize
+}
+
+/// Lo que diga una entrada de la tabla fundida. Se escriben siempre dos literales y se copian siempre 32 bytes, y luego se
+/// avanza lo que toque: así no hay que adivinar de qué clase es. Con literales, la copia es de basura, y lejana para no
+/// tropezar con lo recién escrito.
+#[inline(always)]
+unsafe fn soltar<S: Simbolo>(z: &mut Bits, out: &mut *mut S, x: u64) {
+    S::dos(*out, x >> 32);
+    let q = out.add((x >> 24 & 3) as usize);
+    (q as *mut [u8; 32]).write_unaligned((q.sub(distancia(z, x)) as *const [u8; 32]).read_unaligned());
+    *out = out.add((x >> 16 & 255) as usize);
+    z.quitar(x as u32);
+}
+
+/// Hasta dos entradas de la tabla fundida, o un símbolo por las otras, sin comprobar límites. Devuelve `true`, sin haber
+/// consumido nada, si toca algo que no es rutina (fin de bloque o datos inválidos).
+#[inline(always)]
+unsafe fn paso<S: Simbolo>(z: &mut Bits, out: &mut *mut S, base: *const S, t: *const Inflador) -> bool {
+    let fun = &raw const (*t).fun as *const u64;
+    let fundida = |z: &Bits| *fun.add(z.b as usize & ((1 << TB_FUN) - 1));
+    z.recargar();
+    let x = fundida(z);
+    // Con la ventana conocida se comprueban las distancias, y las de los literales también tienen que caber.
+    let hay = |o: *mut S| o.offset_from(base) as usize;
+    if x & OTRAS == 0 && (!S::COMPROBAR || (hay(*out) >= 1024 && distancia(z, x) <= hay(*out))) {
+        soltar(z, out, x);
+        let x = fundida(z);
+        if x & OTRAS == 0 && (!S::COMPROBAR || distancia(z, x) <= hay(*out)) {
+            soltar(z, out, x);
+        }
+        return false;
+    }
+    simbolo(z, out, base, &raw const (*t).lit as *const u32, &raw const (*t).dis as *const u32)
+}
+
+/// Un símbolo, con el búfer de bits recién recargado. Como `paso`.
+#[inline(always)]
+unsafe fn simbolo<S: Simbolo>(z: &mut Bits, out: &mut *mut S, base: *const S, lit: *const u32, dis: *const u32) -> bool {
     let ancho = 16 / std::mem::size_of::<S>();
     let o = *out;
-    z.recargar();
     let mut e = *lit.add((z.b & ((1 << TB_LIT) - 1)) as usize);
     if e & LITERAL != 0 {
-        *out = literales(o, e);
+        o.write(S::de((e >> 16) as u8));
+        *out = o.add(1);
         z.quitar(e & 0xFF);
         return false;
     }
@@ -613,7 +755,7 @@ pub struct Carril<'a, S> {
 impl<S: Simbolo> Carril<'_, S> {
     /// Cuántos pasos seguidos se pueden dar sin mirar los límites.
     unsafe fn holgura(&self, z: &Bits) -> usize {
-        // Un paso gasta 48 bits como mucho y escribe 258 símbolos.
+        // Un paso gasta 48 bits como mucho y escribe 258 símbolos como mucho, sin contar lo que se pasa la copia.
         let ent = self.ent.add(self.n).offset_from(z.p).max(0) as usize / 6;
         let sal = self.lim.offset_from(self.out).max(0) as usize / 258;
         ent.min(sal)
@@ -632,7 +774,7 @@ pub unsafe fn decodificar_dos<S: Simbolo>(a: &mut Carril<S>, b: &mut Carril<S>) 
         return (a.z.fase != Fase::Huffman) as u8 | ((b.z.fase != Fase::Huffman) as u8) << 1;
     }
     let (mut za, mut zb) = (Bits::en(a.ent, a.z.bit), Bits::en(b.ent, b.z.bit));
-    let (la, da, lb, db) = (a.z.lit.as_ptr(), a.z.dis.as_ptr(), b.z.lit.as_ptr(), b.z.dis.as_ptr());
+    let (ta, tb): (*const Inflador, *const Inflador) = (&*a.z, &*b.z);
     let cuales = 'fuera: loop {
         let (ka, kb) = (a.holgura(&za), b.holgura(&zb));
         if ka.min(kb) < 16 {
@@ -640,9 +782,9 @@ pub unsafe fn decodificar_dos<S: Simbolo>(a: &mut Carril<S>, b: &mut Carril<S>) 
         }
         let (mut oa, mut ob) = (a.out, b.out);
         for _ in 0..ka.min(kb) {
-            let cual = if paso(&mut za, &mut oa, a.base, la, da) {
+            let cual = if paso(&mut za, &mut oa, a.base, ta) {
                 1
-            } else if paso(&mut zb, &mut ob, b.base, lb, db) {
+            } else if paso(&mut zb, &mut ob, b.base, tb) {
                 2
             } else {
                 continue;
@@ -668,7 +810,7 @@ pub unsafe fn decodificar_uno<S: Simbolo>(a: &mut Carril<S>) {
         return;
     }
     let mut za = Bits::en(a.ent, a.z.bit);
-    let (la, da) = (a.z.lit.as_ptr(), a.z.dis.as_ptr());
+    let ta: *const Inflador = &*a.z;
     'fuera: loop {
         let k = a.holgura(&za);
         if k < 16 {
@@ -676,7 +818,7 @@ pub unsafe fn decodificar_uno<S: Simbolo>(a: &mut Carril<S>) {
         }
         let mut oa = a.out;
         for _ in 0..k {
-            if paso(&mut za, &mut oa, a.base, la, da) {
+            if paso(&mut za, &mut oa, a.base, ta) {
                 a.out = oa;
                 break 'fuera;
             }

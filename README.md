@@ -6,7 +6,8 @@ Lector de PDF con motor propio, en Rust y sin dependencias, para [PDF arena](htt
 transparencia y texto en Helvetica. Si una página usa algo que no conoce, da un error en vez de una imagen incompleta.
 
 - `src/inflar.rs`: núcleo Deflate, con marcadores para la ventana desconocida, y buscador de bloques. Dos literales
-  cortos seguidos salen de una sola consulta a la tabla.
+  seguidos, o una copia corta con su distancia, salen de una sola consulta a la tabla. La idea es de la biblioteca estándar de
+  [Blood](https://blood-lang.org) (MIT).
 - `src/flujo.rs`: un solo flujo repartido entre todos los hilos, sin barreras ni lotes. Cada hilo decodifica dos
   zonas a la vez, entrelazadas, para no esperar a la tabla entre un símbolo y el siguiente.
 - `src/objeto.rs`: objetos PDF y analizador léxico.
