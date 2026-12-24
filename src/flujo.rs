@@ -2,8 +2,8 @@
 //!
 //! La entrada se parte en zonas. Cada hilo coge las dos siguientes, busca a ciegas el primer bloque que empieza en
 //! cada una y las decodifica a la vez, con los símbolos de las dos entrelazados, hasta la primera frontera de bloque
-//! de la zona posterior, con marcadores donde haría falta la ventana que aún no se conoce. Coser una zona con la anterior es barato (resolver sus últimos 32 KiB), así
-//! que se hace en orden y bajo el cerrojo; entregar los datos, que es caro, vuelve a ir en paralelo.
+//! de la zona posterior, con marcadores donde haría falta la ventana que aún no se conoce. Coser una zona con la anterior es
+//! barato (resolver sus últimos 32 KiB), así que se hace en orden; entregar los datos, que es caro, vuelve a ir en paralelo.
 //!
 //! No hay lotes ni barreras: un hilo lento retrasa la entrega de su zona, pero los demás siguen decodificando
 //! mientras queden búferes. Si una zona no empieza donde acabó la anterior (falso positivo, bloques fijos o
@@ -12,7 +12,7 @@ use crate::inflar::{buscar_bloque, cabecera_zlib, decodificar_bloques, decodific
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// Convierte un símbolo en su byte: 0..256 es él mismo y 0x8000.. apunta a la ventana.
 pub type Tabla = [u8; 65536];
@@ -41,7 +41,7 @@ pub fn a_bytes(datos: &[u16], tabla: &Tabla, sal: &mut [u8]) {
     }
 }
 
-/// Recibe trozos del flujo decodificado, desde varios hilos y en cualquier orden.
+/// Recibe trozos del flujo decodificado, desde varios hilos y en cualquier orden. Ninguno está vacío.
 pub trait Destino: Sync {
     /// `datos` son símbolos: el byte de cada uno es `tabla[símbolo]`. `pos` es la posición del primero.
     fn recibir(&self, pos: u64, datos: &[u16], tabla: &Tabla);
@@ -78,25 +78,86 @@ pub fn zonas(len: u64) -> Config {
     Config { zona: (len as usize / (c.hilos * 8)).clamp(256 * 1024, 1024 * 1024), ..c }
 }
 
-/// Lee sin mover el cursor: varios hilos comparten el fichero. No se usa mmap porque sus páginas cuentan como RAM.
-pub fn leer_en(f: &File, buf: &mut [u8], pos: u64) -> io::Result<usize> {
-    let mut hecho = 0;
-    while hecho < buf.len() {
-        #[cfg(unix)]
-        let k = std::os::unix::fs::FileExt::read_at(f, &mut buf[hecho..], pos + hecho as u64)?;
-        #[cfg(windows)]
-        let k = std::os::windows::fs::FileExt::seek_read(f, &mut buf[hecho..], pos + hecho as u64)?;
-        if k == 0 {
-            break;
+/// Un fichero que leen varios hilos a la vez, sin mover el cursor. No se usa mmap porque sus páginas cuentan como RAM.
+///
+/// Windows atiende de una en una las lecturas de un mismo descriptor, y doce hilos no leían más deprisa que uno. Por eso
+/// allí cada hilo tiene el suyo.
+pub struct Fichero {
+    f: File,
+    /// Se abren al usarlos. `None` si no se ha podido: entonces se lee del original.
+    #[cfg(windows)]
+    copias: [std::sync::OnceLock<Option<File>>; 32],
+}
+impl From<File> for Fichero {
+    fn from(f: File) -> Fichero {
+        Fichero {
+            f,
+            #[cfg(windows)]
+            copias: [const { std::sync::OnceLock::new() }; 32],
         }
-        hecho += k;
     }
-    Ok(hecho)
+}
+impl Fichero {
+    pub fn abrir(ruta: impl AsRef<std::path::Path>) -> io::Result<Fichero> {
+        File::open(ruta).map(Fichero::from)
+    }
+    pub fn tamano(&self) -> io::Result<u64> {
+        Ok(self.f.metadata()?.len())
+    }
+    /// Llena `buf` con lo que hay desde `pos`. Devuelve cuánto ha leído: menos solo si se acaba el fichero.
+    pub fn leer_en(&self, buf: &mut [u8], pos: u64) -> io::Result<usize> {
+        let mut hecho = 0;
+        #[cfg(windows)]
+        let f = self.mio();
+        while hecho < buf.len() {
+            #[cfg(unix)]
+            let k = std::os::unix::fs::FileExt::read_at(&self.f, &mut buf[hecho..], pos + hecho as u64)?;
+            #[cfg(windows)]
+            let k = std::os::windows::fs::FileExt::seek_read(f, &mut buf[hecho..], pos + hecho as u64)?;
+            if k == 0 {
+                break;
+            }
+            hecho += k;
+        }
+        Ok(hecho)
+    }
+    /// El descriptor de este hilo. Con más hilos que copias, algunos comparten: van más despacio, pero bien.
+    #[cfg(windows)]
+    fn mio(&self) -> &File {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        static HILOS: AtomicUsize = AtomicUsize::new(0);
+        thread_local!(static YO: usize = HILOS.fetch_add(1, Relaxed));
+        let copia = &self.copias[YO.with(|&y| y) % self.copias.len()];
+        copia.get_or_init(|| reabrir(&self.f)).as_ref().unwrap_or(&self.f)
+    }
+}
+/// El mismo fichero con otro descriptor. `File::try_clone` no vale: el que da comparte el turno con el original.
+#[cfg(windows)]
+fn reabrir(f: &File) -> Option<File> {
+    use std::ffi::c_void;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    extern "system" {
+        fn ReOpenFile(fichero: *mut c_void, acceso: u32, compartir: u32, opciones: u32) -> *mut c_void;
+    }
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const COMPARTIR_TODO: u32 = 7;
+    let h = unsafe { ReOpenFile(f.as_raw_handle(), GENERIC_READ, COMPARTIR_TODO, 0) };
+    // INVALID_HANDLE_VALUE es -1.
+    (h as isize != -1).then(|| unsafe { File::from_raw_handle(h) })
+}
+
+/// Un búfer de salida: los `VENTANA` símbolos anteriores y, detrás, `n` nuevos.
+struct Parte {
+    sal: Vec<u16>,
+    n: usize,
 }
 
 struct Trozo {
     i: u64,
-    /// `VENTANA` marcadores y, detrás, la salida.
+    /// Los búferes que ya ha llenado. Lo que no cabe en uno sigue en otro: hacerlo crecer sería copiarlo entero a memoria sin
+    /// estrenar, y con todos los hilos a la vez eso costaba tanto como descomprimir.
+    llenas: Vec<Parte>,
+    /// El búfer en curso. Delante del primero, en vez de símbolos, hay marcadores.
     sal: Vec<u16>,
     n: usize,
     /// Bit absoluto donde empezó y donde se detuvo. `None` si no encontró ningún bloque.
@@ -111,10 +172,13 @@ struct Trabajador {
     tabla: Box<Tabla>,
 }
 
+/// Una parte de una zona ya cosida, lista para entregar.
 struct Cosido {
-    trozo: Trozo,
-    ventana: Box<[u8; VENTANA]>,
+    parte: Parte,
+    /// La ventana que hay delante de la zona.
+    ventana: Arc<[u8; VENTANA]>,
     pos: u64,
+    ultima: bool,
 }
 
 struct Estado {
@@ -122,9 +186,10 @@ struct Estado {
     por_coser: u64,
     listos: Vec<Trozo>,
     entregas: VecDeque<Cosido>,
-    libres: Vec<Vec<u16>>,
-    ventanas: Vec<Box<[u8; VENTANA]>>,
-    ventana: Box<[u8; VENTANA]>,
+    /// Cuántas zonas más se pueden empezar antes de entregar alguna.
+    libres: usize,
+    /// La que hay delante de `por_coser`. No está mientras alguien cose.
+    ventana: Option<Arc<[u8; VENTANA]>>,
     bit: u64,
     pos: u64,
     acabado: bool,
@@ -142,11 +207,15 @@ pub struct Resumen {
 }
 
 struct Flujo<'a> {
-    f: &'a File,
+    f: &'a Fichero,
     pos: u64,
     len: u64,
     zona: u64,
     zonas: u64,
+    /// Símbolos nuevos que caben en un búfer.
+    caben: usize,
+    /// Búferes sin usar. El último es el que más probablemente siga en la caché.
+    bufers: Mutex<Vec<Vec<u16>>>,
 }
 
 fn corrupto() -> io::Error {
@@ -166,6 +235,11 @@ struct Curso {
 const MARGEN: u64 = 64 * 1024;
 
 impl Flujo<'_> {
+    fn bufer(&self) -> Vec<u16> {
+        let b = self.bufers.lock().unwrap().pop();
+        b.unwrap_or_else(|| vec![0; VENTANA + self.caben + COLA])
+    }
+
     /// Decodifica la zona `i` desde el bit `desde` o, si no se sabe, desde el primer bloque que encuentre.
     fn decodificar(&self, t: &mut Trozo, w: &mut Trabajador, desde: Option<u64>) -> io::Result<()> {
         if let Some(mut c) = self.empezar(t, w, desde)? {
@@ -229,6 +303,10 @@ impl Flujo<'_> {
         let (ini_zona, fin_zona) = (t.i * self.zona, ((t.i + 1) * self.zona).min(self.len));
         let meta = if t.i + 1 == self.zonas { u64::MAX } else { fin_zona * 8 };
         t.n = 0;
+        t.llenas.clear();
+        for (i, x) in t.sal[..VENTANA].iter_mut().enumerate() {
+            *x = 0x8000 | i as u16;
+        }
         t.ini = desde;
         t.parada = Parada::Bloque;
         if let Some(b) = desde {
@@ -258,7 +336,7 @@ impl Flujo<'_> {
         if w.ent.len() < total + RELLENO {
             w.ent.resize(total + RELLENO, 0);
         }
-        if total > c.cargado && leer_en(self.f, &mut w.ent[c.cargado..total], self.pos + c.e0 + c.cargado as u64)? < total - c.cargado {
+        if total > c.cargado && self.f.leer_en(&mut w.ent[c.cargado..total], self.pos + c.e0 + c.cargado as u64)? < total - c.cargado {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         w.ent[total..total + RELLENO].fill(0);
@@ -282,14 +360,13 @@ impl Flujo<'_> {
     }
 
     unsafe fn carril<'a>(&self, t: &'a mut Trozo, w: &'a mut Trabajador, c: &Curso) -> Carril<'a, u16> {
-        let cap = t.sal.len() - VENTANA - COLA;
         let base = t.sal.as_mut_ptr();
-        let (out, lim) = (base.add(VENTANA + t.n), base.add(VENTANA + cap));
+        let (out, lim) = (base.add(VENTANA + t.n), base.add(VENTANA + self.caben));
         Carril { z: &mut w.z, ent: w.ent.as_ptr(), n: c.cargado - self.reserva(c), base, out, lim }
     }
 
-    /// Sigue con la zona hasta acabarla o, con `un_bloque`, hasta el comienzo del bloque siguiente. Devuelve si la zona
-    /// está acabada; entonces deja `t.parada` y `t.fin`.
+    /// Sigue con la zona hasta acabarla o, con `un_bloque`, hasta el comienzo del bloque siguiente o hasta llenar el búfer.
+    /// Devuelve si la zona está acabada; entonces deja `t.parada` y `t.fin`.
     fn seguir(&self, t: &mut Trozo, w: &mut Trabajador, c: &mut Curso, un_bloque: bool) -> io::Result<bool> {
         loop {
             let reserva = self.reserva(c);
@@ -310,8 +387,13 @@ impl Flujo<'_> {
             };
             match parada {
                 Parada::Lleno => {
-                    let cap = t.sal.len() - VENTANA - COLA;
-                    t.sal.resize(VENTANA + cap + cap / 2 + COLA, 0);
+                    let mut sal = self.bufer();
+                    sal[..VENTANA].copy_from_slice(&t.sal[t.n..t.n + VENTANA]);
+                    let sal = std::mem::replace(&mut t.sal, sal);
+                    t.llenas.push(Parte { sal, n: std::mem::take(&mut t.n) });
+                    if un_bloque {
+                        return Ok(false); // lo que queda del bloque, por el camino rápido
+                    }
                 }
                 Parada::Entrada if !completo => {
                     let hasta = c.e0 + c.cargado as u64 + MARGEN * 4;
@@ -327,66 +409,43 @@ impl Flujo<'_> {
         }
     }
 
-    /// Engancha en orden las zonas que ya estén listas. Se llama con el cerrojo echado.
-    fn coser(&self, e: &mut Estado, w: &mut Trabajador) -> io::Result<()> {
-        while !e.acabado {
-            let Some(k) = e.listos.iter().position(|t| t.i == e.por_coser) else { break };
-            let mut t = e.listos.swap_remove(k);
-            let encaja = t.ini == Some(e.bit) && matches!(t.parada, Parada::Bloque | Parada::Fin);
-            if !encaja {
-                e.repetidas += 1;
-                self.decodificar(&mut t, w, Some(e.bit))?;
-                if !matches!(t.parada, Parada::Bloque | Parada::Fin) {
-                    return Err(corrupto());
-                }
+    /// Engancha una zona con la anterior, que acaba en `bit` y deja la ventana `previa`. Deja en `nueva` la suya, y dice si ha
+    /// habido que repetirla.
+    fn coser(&self, t: &mut Trozo, w: &mut Trabajador, bit: u64, previa: &[u8; VENTANA], nueva: &mut [u8; VENTANA]) -> io::Result<bool> {
+        let bien = |t: &Trozo| matches!(t.parada, Parada::Bloque | Parada::Fin);
+        let encaja = t.ini == Some(bit) && bien(t);
+        if !encaja {
+            self.decodificar(t, w, Some(bit))?;
+            if !bien(t) {
+                return Err(corrupto());
             }
-            e.bit = t.fin;
-            e.por_coser += 1;
-            e.acabado = t.parada == Parada::Fin;
-            let previa = &e.ventana;
-            let mut nueva = e.ventanas.pop().unwrap_or_else(|| Box::new([0; VENTANA]));
-            let guardados = VENTANA.saturating_sub(t.n);
-            nueva[..guardados].copy_from_slice(&previa[VENTANA - guardados..]);
-            let cola = &t.sal[VENTANA + t.n - (VENTANA - guardados)..VENTANA + t.n];
-            for (d, &s) in nueva[guardados..].iter_mut().zip(cola) {
-                *d = if s & 0x8000 != 0 { previa[(s & 0x7FFF) as usize] } else { s as u8 };
-            }
-            let previa = std::mem::replace(&mut e.ventana, nueva);
-            let (pos, n) = (e.pos, t.n as u64);
-            e.pos += n;
-            e.entregas.push_back(Cosido { trozo: t, ventana: previa, pos });
         }
-        Ok(())
+        w.tabla[0x8000..].copy_from_slice(previa);
+        a_bytes(&t.sal[t.n..t.n + VENTANA], &w.tabla, nueva);
+        Ok(!encaja)
     }
 }
 
 /// Descomprime el flujo (zlib) que ocupa `len` bytes de `f` desde `pos` y lo entrega a trozos a `destino`.
-pub fn descomprimir(f: &File, pos: u64, len: u64, cfg: Config, destino: &impl Destino) -> io::Result<Resumen> {
+pub fn descomprimir(f: &Fichero, pos: u64, len: u64, cfg: Config, destino: &impl Destino) -> io::Result<Resumen> {
     let mut cab = [0u8; 2];
-    leer_en(f, &mut cab, pos)?;
+    f.leer_en(&mut cab, pos)?;
     if !cabecera_zlib(&cab) {
         return Err(corrupto());
     }
     let zona = cfg.zona.max(4096) as u64;
-    let fl = Flujo { f, pos, len, zona, zonas: len.div_ceil(zona).max(1) };
+    // Más grandes ocupan más y no van más deprisa. Más pequeños, los trozos que se entregan son tantos que cuesta más.
+    let caben = (zona as usize * 4).min(1 << 20);
+    let fl = Flujo { f, pos, len, zona, zonas: len.div_ceil(zona).max(1), caben, bufers: Mutex::default() };
     let hilos = cfg.hilos.clamp(1, fl.zonas as usize);
-    let nuevo = || {
-        let mut v = vec![0u16; VENTANA + cfg.zona * 3 + COLA];
-        for (i, x) in v[..VENTANA].iter_mut().enumerate() {
-            *x = 0x8000 | i as u16;
-        }
-        v
-    };
-    // Dos por hilo, que decodifica las zonas de dos en dos.
-    let mut quedan_por_crear = 2 * hilos + cfg.espera;
     let estado = Mutex::new(Estado {
         proxima: 0,
         por_coser: 0,
         listos: Vec::new(),
         entregas: VecDeque::new(),
-        libres: Vec::new(),
-        ventanas: Vec::new(),
-        ventana: Box::new([0; VENTANA]),
+        // Dos por hilo, que decodifica las zonas de dos en dos.
+        libres: 2 * hilos + cfg.espera,
+        ventana: Some(Arc::new([0; VENTANA])),
         bit: 16,
         pos: 0,
         acabado: false,
@@ -394,17 +453,10 @@ pub fn descomprimir(f: &File, pos: u64, len: u64, cfg: Config, destino: &impl De
         error: None,
         repetidas: 0,
     });
-    {
-        let e = &mut estado.lock().unwrap();
-        while quedan_por_crear > 0 {
-            e.libres.push(Vec::new()); // se reservan al usarse
-            quedan_por_crear -= 1;
-        }
-    }
     let aviso = Condvar::new();
     enum Tarea {
-        /// La zona, y la siguiente si viene otro búfer.
-        Decodificar(u64, Vec<u16>, Option<Vec<u16>>),
+        /// La zona y, si es verdadero, también la siguiente.
+        Decodificar(u64, bool),
         Entregar(Cosido),
         Trabajar,
     }
@@ -446,11 +498,12 @@ pub fn descomprimir(f: &File, pos: u64, len: u64, cfg: Config, destino: &impl De
                         return;
                     }
                 } else if e.proxima < fl.zonas {
-                    if let Some(b) = if destino.lleno() { None } else { e.libres.pop() } {
+                    if e.libres > 0 && !destino.lleno() {
                         // De dos en dos: un hilo saca más entrelazando dos zonas (véase `decodificar_dos`).
-                        let otro = if e.proxima + 1 < fl.zonas { e.libres.pop() } else { None };
-                        e.proxima += 1 + otro.is_some() as u64;
-                        break Tarea::Decodificar(e.proxima - 1 - otro.is_some() as u64, b, otro);
+                        let (i, dos) = (e.proxima, e.libres > 1 && e.proxima + 1 < fl.zonas);
+                        e.proxima += 1 + dos as u64;
+                        e.libres -= 1 + dos as usize;
+                        break Tarea::Decodificar(i, dos);
                     }
                 } else if e.por_coser == fl.zonas {
                     e.error = Some(corrupto()); // se acabó la entrada sin bloque final
@@ -461,10 +514,10 @@ pub fn descomprimir(f: &File, pos: u64, len: u64, cfg: Config, destino: &impl De
             };
             drop(e);
             match tarea {
-                Tarea::Decodificar(i, sal, otra) => {
-                    let trozo = |i, sal: Vec<u16>| Trozo { i, sal: if sal.is_empty() { nuevo() } else { sal }, n: 0, ini: None, fin: 0, parada: Parada::Error };
-                    let mut t = trozo(i, sal);
-                    let mut t2 = otra.map(|s| trozo(i + 1, s));
+                Tarea::Decodificar(i, dos) => {
+                    let trozo = |i| Trozo { i, llenas: Vec::new(), sal: fl.bufer(), n: 0, ini: None, fin: 0, parada: Parada::Error };
+                    let mut t = trozo(i);
+                    let mut t2 = dos.then(|| trozo(i + 1));
                     let r = match &mut t2 {
                         Some(t2) => fl.decodificar_par((&mut t, &mut w), (t2, &mut w2)),
                         None => fl.decodificar(&mut t, &mut w, if i == 0 { Some(16) } else { None }),
@@ -472,27 +525,58 @@ pub fn descomprimir(f: &File, pos: u64, len: u64, cfg: Config, destino: &impl De
                     e = estado.lock().unwrap();
                     e.listos.push(t);
                     e.listos.extend(t2);
-                    let antes = e.entregas.len();
-                    if let Err(x) = r.and_then(|_| fl.coser(&mut e, &mut w)) {
-                        e.error = Some(x);
+                    // Se cose en orden, así que de uno en uno, pero sin el cerrojo: los demás siguen a lo suyo.
+                    let mut r = r;
+                    while r.is_ok() && !e.acabado && e.error.is_none() {
+                        let Some(k) = e.listos.iter().position(|t| t.i == e.por_coser) else { break };
+                        // Si ya hay alguien cosiendo, al acabar verá esta zona.
+                        let Some(previa) = e.ventana.take() else { break };
+                        let mut trozo = e.listos.swap_remove(k);
+                        let bit = e.bit;
+                        drop(e);
+                        let mut nueva = Arc::new([0; VENTANA]);
+                        let cosida = fl.coser(&mut trozo, &mut w, bit, &previa, Arc::get_mut(&mut nueva).expect("aún no la tiene nadie más"));
+                        e = estado.lock().unwrap();
+                        r = cosida.map(|repetida| {
+                            e.repetidas += repetida as u64;
+                            e.bit = trozo.fin;
+                            e.por_coser += 1;
+                            e.acabado = trozo.parada == Parada::Fin;
+                            e.ventana = Some(nueva);
+                            let antes = e.entregas.len();
+                            for parte in trozo.llenas {
+                                let pos = e.pos;
+                                e.pos += parte.n as u64;
+                                e.entregas.push_back(Cosido { parte, ventana: previa.clone(), pos, ultima: false });
+                            }
+                            let pos = e.pos;
+                            e.pos += trozo.n as u64;
+                            e.entregas.push_back(Cosido { parte: Parte { sal: trozo.sal, n: trozo.n }, ventana: previa, pos, ultima: true });
+                            if e.acabado {
+                                aviso.notify_all();
+                            } else {
+                                // Una entrega la hace este mismo hilo; para las demás hay que despertar a otros.
+                                for _ in antes.max(1)..e.entregas.len() {
+                                    aviso.notify_one();
+                                }
+                            }
+                        });
+                    }
+                    if let Err(x) = r {
+                        e.error.get_or_insert(x);
                         aviso.notify_all();
                         return;
                     }
-                    if e.acabado {
-                        aviso.notify_all();
-                    } else {
-                        // Una entrega la hace este mismo hilo; para las demás hay que despertar a otros.
-                        for _ in antes + 1..e.entregas.len() {
-                            aviso.notify_one();
-                        }
-                    }
                 }
                 Tarea::Entregar(c) => {
-                    w.tabla[0x8000..].copy_from_slice(&c.ventana[..]);
-                    destino.recibir(c.pos, &c.trozo.sal[VENTANA..VENTANA + c.trozo.n], &w.tabla);
+                    // Vacía si la zona no tenía ningún bloque o si acabó justo al llenar un búfer.
+                    if c.parte.n > 0 {
+                        w.tabla[0x8000..].copy_from_slice(&c.ventana[..]);
+                        destino.recibir(c.pos, &c.parte.sal[VENTANA..VENTANA + c.parte.n], &w.tabla);
+                    }
+                    fl.bufers.lock().unwrap().push(c.parte.sal);
                     e = estado.lock().unwrap();
-                    e.libres.push(c.trozo.sal);
-                    e.ventanas.push(c.ventana);
+                    e.libres += c.ultima as usize;
                     e.en_curso -= 1;
                     if destino.pendiente() {
                         aviso.notify_all();
@@ -541,7 +625,7 @@ impl Destino for Memoria {
 }
 
 /// Descomprime en paralelo un flujo cuyo tamaño se conoce de antemano. Si da menos bytes, devuelve los que haya.
-pub fn descomprimir_en_memoria(f: &File, pos: u64, len: u64, cfg: Config, n: usize) -> io::Result<Vec<u8>> {
+pub fn descomprimir_en_memoria(f: &Fichero, pos: u64, len: u64, cfg: Config, n: usize) -> io::Result<Vec<u8>> {
     let mut v = vec![0u8; n];
     let r = descomprimir(f, pos, len, cfg, &Memoria { p: v.as_mut_ptr(), n: n as u64 })?;
     v.truncate(r.bytes.min(n as u64) as usize);

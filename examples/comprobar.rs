@@ -1,6 +1,6 @@
 //! Descomprime el flujo más largo de un PDF y lo compara con zlib-rs/miniz. Enseña también cómo son sus copias.
 use galgo::flujo::*;
-use std::{fs::File, sync::Mutex};
+use std::sync::Mutex;
 struct Todo(Mutex<Vec<u8>>);
 impl Destino for Todo {
     fn recibir(&self, pos: u64, d: &[u16], t: &Tabla) {
@@ -25,7 +25,7 @@ fn main() {
     for z in [256, 512, 1024] {
         let t = Todo(Mutex::new(vec![]));
         let c = Config { zona: z * 1024, ..Default::default() };
-        let x = descomprimir(&File::open(&a[1]).unwrap(), mejor.0 as u64, (mejor.1 - mejor.0) as u64, c, &t).unwrap();
+        let x = descomprimir(&Fichero::abrir(&a[1]).unwrap(), mejor.0 as u64, (mejor.1 - mejor.0) as u64, c, &t).unwrap();
         println!("zona {z}K: {} bytes, iguales: {}, {} zonas, {} repetidas", x.bytes, *t.0.lock().unwrap() == r, x.zonas, x.repetidas);
     }
 }

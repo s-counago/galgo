@@ -2,12 +2,11 @@
 //!
 //! Nada se carga hasta que se pide. Las tablas xref clásicas ni siquiera se leen: se comprueba dónde están y cada
 //! entrada, que ocupa 20 bytes exactos, se consulta en el fichero.
-use crate::flujo::{descomprimir, descomprimir_en_memoria, leer_en, zonas, Destino, Tabla};
+use crate::flujo::{descomprimir, descomprimir_en_memoria, zonas, Destino, Fichero, Tabla};
 use crate::inflar::{inflar_zlib_en, Inflador, RELLENO};
 use crate::objeto::{Dic, Fallo, Flujo, Lexer, Obj};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -66,7 +65,7 @@ pub struct Taller {
 }
 
 pub struct Documento {
-    f: File,
+    f: Fichero,
     len: u64,
     /// El fichero entero, si es pequeño: ahorra una lectura por objeto.
     entero: Option<Vec<u8>>,
@@ -83,8 +82,8 @@ const PEQUENO: u64 = 1 << 18;
 
 impl Documento {
     pub fn abrir(ruta: impl AsRef<Path>) -> Res<Documento> {
-        let f = File::open(ruta)?;
-        let len = f.metadata()?.len();
+        let f = Fichero::abrir(ruta)?;
+        let len = f.tamano()?;
         let mut d = Documento {
             f,
             len,
@@ -97,7 +96,7 @@ impl Documento {
         };
         if len <= PEQUENO {
             let mut v = vec![0u8; len as usize];
-            if leer_en(&d.f, &mut v, 0)? == v.len() {
+            if d.f.leer_en(&mut v, 0)? == v.len() {
                 d.entero = Some(v);
             }
         }
@@ -113,12 +112,12 @@ impl Documento {
         Ok(d)
     }
 
-    pub fn fichero(&self) -> &File {
+    pub fn fichero(&self) -> &Fichero {
         &self.f
     }
-    /// Como `leer_en`.
+    /// Como `Fichero::leer_en`.
     fn leer(&self, b: &mut [u8], pos: u64) -> Res<usize> {
-        let Some(v) = &self.entero else { return Ok(leer_en(&self.f, b, pos)?) };
+        let Some(v) = &self.entero else { return Ok(self.f.leer_en(b, pos)?) };
         let v = &v[(pos.min(v.len() as u64)) as usize..];
         let n = v.len().min(b.len());
         b[..n].copy_from_slice(&v[..n]);

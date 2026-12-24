@@ -1,5 +1,5 @@
 //! El descompresor contra zlib-like de referencia: flujos de todo tipo, zonas diminutas y entrada corrupta.
-use galgo::flujo::{descomprimir, Config, Destino, Tabla};
+use galgo::flujo::{descomprimir, Config, Destino, Fichero, Tabla};
 use std::sync::Mutex;
 
 struct Todo(Mutex<Vec<u8>>);
@@ -54,10 +54,10 @@ fn datos(clase: u32, n: usize) -> Vec<u8> {
     v
 }
 
-fn fichero(nombre: &str, z: &[u8]) -> std::fs::File {
+fn fichero(nombre: &str, z: &[u8]) -> Fichero {
     let p = std::env::temp_dir().join(format!("galgo_{}_{nombre}", std::process::id()));
     std::fs::write(&p, z).unwrap();
-    std::fs::File::open(p).unwrap()
+    Fichero::abrir(p).unwrap()
 }
 
 #[test]
@@ -127,6 +127,46 @@ fn entrada_por_entregas() {
             }
         }
         assert!(sal[VENTANA..o].iter().zip(&d).all(|(&a, &b)| a == b as u16) && o == VENTANA + d.len());
+    }
+}
+
+/// La salida, repartida en búferes de cualquier tamaño: sale lo mismo y nadie escribe más allá de `COLA`.
+#[test]
+fn bufers_encadenados() {
+    use galgo::inflar::*;
+    const TESTIGO: u16 = 0x7E57;
+    for clase in 0..5 {
+        for nivel in [0u8, 1, 6] {
+            let d = datos(clase, 600_000);
+            let z = miniz_oxide::deflate::compress_to_vec_zlib(&d, nivel);
+            let mut ent = z.clone();
+            ent.resize(z.len() + RELLENO, 0);
+            for caben in [1usize, 300, 5_003, 40_000] {
+                // Con uno solo se copia la ventana entera por cada símbolo: basta con el comienzo.
+                let total = if caben == 1 { 3_000 } else { d.len() };
+                let mut inf = Inflador::en(16);
+                let mut sal = vec![TESTIGO; VENTANA + caben + COLA + 64];
+                let mut hecho = 0;
+                while hecho < total {
+                    let base = sal.as_mut_ptr();
+                    let (parada, n) = unsafe {
+                        let mut c = Carril { z: &mut inf, ent: ent.as_ptr(), n: z.len(), base, out: base.add(VENTANA), lim: base.add(VENTANA + caben) };
+                        let p = decodificar_bloques(&mut c, 0, u64::MAX);
+                        (p, c.out.offset_from(base) as usize - VENTANA)
+                    };
+                    let quien = format!("clase {clase} nivel {nivel} caben {caben} hecho {hecho}");
+                    assert!(sal[VENTANA + caben + COLA..].iter().all(|&x| x == TESTIGO), "{quien}");
+                    assert!(sal[VENTANA..VENTANA + n].iter().zip(&d[hecho..]).all(|(&a, &b)| a == b as u16), "{quien}");
+                    hecho += n;
+                    match parada {
+                        Parada::Lleno => sal.copy_within(n..n + VENTANA, 0),
+                        Parada::Fin => break,
+                        p => panic!("{p:?} {quien}"),
+                    }
+                }
+                assert!(hecho >= total && hecho <= d.len());
+            }
+        }
     }
 }
 

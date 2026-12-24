@@ -25,7 +25,7 @@ fn main() {
         }
         p = f + 9;
     }
-    let f = std::fs::File::open(&ruta).unwrap();
+    let f = Fichero::abrir(&ruta).unwrap();
     for bytes in [false, true] {
         for _ in 0..5 {
             let n = Nada(AtomicU64::new(0), bytes);

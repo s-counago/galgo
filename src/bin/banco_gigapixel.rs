@@ -1,6 +1,6 @@
 //! Banco del descompresor: reduce la primera imagen RGB de un PDF a 1000 px y dice cuánto tarda.
 //!   banco_gigapixel FICHERO [HILOS] [ZONA_KB] [SALIDA.ppm]
-use galgo::flujo::{descomprimir, leer_en, Config, Destino, Tabla};
+use galgo::flujo::{descomprimir, Config, Destino, Fichero, Tabla};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -74,14 +74,14 @@ fn main() {
     if let Some(z) = a.get(3) {
         cfg.zona = z.parse::<usize>().unwrap() * 1024;
     }
-    let f = std::fs::File::open(&a[1]).unwrap();
+    let f = Fichero::abrir(&a[1]).unwrap();
     let mut cab = vec![0u8; 65536];
-    let n = leer_en(&f, &mut cab, 0).unwrap();
+    let n = f.leer_en(&mut cab, 0).unwrap();
     let busca = |p: &[u8], d: usize| cab[d..n].windows(p.len()).position(|w| w == p).map(|k| d + k + p.len());
     let i = busca(b"/Width", 0).unwrap();
     let lado: u32 = String::from_utf8_lossy(&cab[i..i + 12]).trim().split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap();
     let pos = busca(b"stream\n", i).unwrap() as u64;
-    let len = f.metadata().unwrap().len() - pos;
+    let len = f.tamano().unwrap() - pos;
     let t0 = Instant::now();
     let b: Vec<u32> = (0..=1000u64).map(|i| ((i * lado as u64 + 500) / 1000) as u32).collect();
     let c = Cajas { fila: lado as u64 * 3, xb: b.clone(), yb: b, sumas: (0..1000).map(|_| Mutex::new(vec![0; 3000])).collect() };

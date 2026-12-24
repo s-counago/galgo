@@ -10,6 +10,7 @@ transparencia y texto en Helvetica. Si una página usa algo que no conoce, da un
   [Blood](https://blood-lang.org) (MIT).
 - `src/flujo.rs`: un solo flujo repartido entre todos los hilos, sin barreras ni lotes. Cada hilo decodifica dos
   zonas a la vez, entrelazadas, para no esperar a la tabla entre un símbolo y el siguiente.
+  La salida va a búferes que no crecen: lo que no cabe en uno sigue en otro. En Windows, cada hilo lee con su propio descriptor.
 - `src/objeto.rs`: objetos PDF y analizador léxico.
 - `src/documento.rs`: xref clásica y comprimida, actualizaciones incrementales, object streams y filtros.
 - `src/arbol.rs`: árbol de páginas, con un índice paralelo para los árboles degenerados.
@@ -38,6 +39,7 @@ cargo test --release
 cargo run --release --bin galgo -- FICHERO.pdf 1000 SALIDA 1
 cargo run --release --example paginas -- FICHERO.pdf 1
 cargo run --release --bin banco_gigapixel -- singularidad_gigapixel.pdf [HILOS] [ZONA_KB] [SALIDA.ppm]
+cargo run --release --example duelo -- FICHERO.pdf HILOS VECES
 cargo run --release --example ps_banco -- FUNCION.ps X0 X1 Y0 Y1 [LADO]
 ```
 
@@ -56,7 +58,7 @@ El código es MIT. `fuentes/LiberationSans-Regular.ttf` sustituye a Helvetica y 
 
 - No abre ficheros cifrados ni repara xref rotas. El único filtro es Flate.
 - No se comprueba el Adler-32 de los flujos zlib.
-- Un trozo muy comprimido hace crecer su búfer sin límite.
+- Un trozo muy comprimido ocupa todos los búferes que necesite, sin límite.
 - De las fuentes, solo Helvetica sin incrustar y con WinAnsiEncoding.
 - No dibuja mallas de parches (tipos 6 y 7), grupos de eliminación con más de un elemento, mezclas dentro de grupos sin aislar,
   plantillas pintadas con un patrón, `/Matte`, imágenes en línea ni texto como recorte.
